@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="images/kon-logo.png" alt="Bi KON — bilateral key-only network" width="520">
+  <img src="images/kon-logo.png" alt="Bi KON — bilateral key-only network" width="620">
 </p>
 
 <h1 align="center">Bi KON</h1>
