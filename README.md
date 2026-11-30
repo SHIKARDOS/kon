@@ -14,6 +14,8 @@ A person is known by a key, not by a SIM card.</b></p>
 
 <p align="center"><b>🌐 Language:</b> <a href="README.md">English</a> · <a href="README.ru.md">Русский</a></p>
 
+<p align="center">[![tests](https://github.com/SHIKARDOS/kon/actions/workflows/dart.yml/badge.svg)](https://github.com/SHIKARDOS/kon/actions/workflows/dart.yml)</p>
+
 No phone number. No e-mail. No account server that reads your messages. No subscription, no ads, no tracking.
 
 `Bi` — **bilateral**: a conversation is always one-to-one, and the keys belong to those two people only.
@@ -35,7 +37,8 @@ the device, what reaches the server, and what the server is able to see.
 | [`server/kon_relay.py`](server/kon_relay.py) | The relay itself — ~13 KB, one file |
 | [`server/deploy.sh`](server/deploy.sh) | Deployment on a fresh Ubuntu 24.04 with Caddy (TLS) |
 | [`client/`](client/) | Dart package `kon_protocol` — the crypto the phone runs |
-| [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model and answers to "who can read what" |
+| [docs/PROTOCOL.md](docs/PROTOCOL.md) | Wire protocol: sockets, payload, envelope |
+| [docs/SECURITY.md](docs/SECURITY.md) | Threat model and answers to "who can read what" |
 | [`docs/PUBLIC_SECURITY.md`](docs/PUBLIC_SECURITY.md) | What is stored, where, and for how long |
 | [`LICENSE`](LICENSE) | MIT |
 
@@ -84,6 +87,16 @@ open a packet, corrupted ciphertext fails, every message gets a new nonce, and t
 - Anything above **10 MB** asks the recipient first: *Accept / Decline*. Nobody pushes gigabytes into your phone without asking.
 - The connection is checked every 20 seconds (ping/pong); a silent socket is reconnected instead of pretending to be alive.
 
+## Roadmap
+
+These are plans, not promises. An item sits here only before it exists in the code, and leaves the list the
+day the code lands.
+
+- **Double Ratchet** — a new key for every message, so a leaked key cannot open earlier messages.
+- **Post-quantum key exchange** — hybrid X25519 + ML-KEM (Kyber), so a future quantum computer cannot
+  decrypt what is recorded today.
+- **Bi KON on Windows** — the same messenger inside the Windows build of the player (in progress).
+- **Group chats** — today the network is strictly one-to-one.
 ## What is deliberately not in this repository
 
 - the Android UI and platform services (they live in the player);
