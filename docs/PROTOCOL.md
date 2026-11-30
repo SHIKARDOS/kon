@@ -121,6 +121,28 @@ clients and never stored in this repository.
 | `GET /turn` | temporary TURN credentials |
 | `WS /ws/{kon_id}` | the packet channel |
 
+
+## 11. One message, step by step
+
+```mermaid
+sequenceDiagram
+    participant A as Alice (device)
+    participant R as Relay (blind box)
+    participant B as Bob (device)
+
+    Note over A,B: both know each other's public key (invite link / QR)
+    A->>A: shared = X25519(privA, pubB)<br/>key = HKDF-SHA256(shared)
+    A->>A: box = AES-256-GCM(key, nonce, {"k":"msg","text":"…"})
+    A->>R: {"type":"send","to":konIdB,"payload":box,"pk":pubA}
+    R->>R: konIdB offline? store in SQLite (TTL 7 days)
+    R->>B: {"type":"packet","from":konIdA,"payload":box,"pk":pubA}
+    B->>B: check konIdA == SHA-256(pubA)[:32]
+    B->>B: shared = X25519(privB, pubA) → same key
+    B->>B: AES-256-GCM decrypt → plaintext
+    B->>R: {"type":"ack","msg_id":…}
+    R->>R: delete the packet
+```
+
 ---
 
 © 2026 SHIKARDOS · MIT License

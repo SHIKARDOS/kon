@@ -121,6 +121,28 @@ Nonce — случайный на каждый пакет. Неизвестна�
 | `GET /turn` | временные данные TURN |
 | `WS /ws/{kon_id}` | канал пакетов |
 
+
+## 11. Одно сообщение, по шагам
+
+```mermaid
+sequenceDiagram
+    participant A as Алиса (устройство)
+    participant R as Ретранслятор (слепой ящик)
+    participant B as Боб (устройство)
+
+    Note over A,B: оба знают публичные ключи друг друга (ссылка / QR)
+    A->>A: shared = X25519(privA, pubB)<br/>key = HKDF-SHA256(shared)
+    A->>A: box = AES-256-GCM(key, nonce, {"k":"msg","text":"…"})
+    A->>R: {"type":"send","to":konIdB,"payload":box,"pk":pubA}
+    R->>R: Боб не в сети? пакет в SQLite (TTL 7 дней)
+    R->>B: {"type":"packet","from":konIdA,"payload":box,"pk":pubA}
+    B->>B: проверка konIdA == SHA-256(pubA)[:32]
+    B->>B: shared = X25519(privB, pubA) → тот же ключ
+    B->>B: AES-256-GCM расшифровка → открытый текст
+    B->>R: {"type":"ack","msg_id":…}
+    R->>R: пакет удалён
+```
+
 ---
 
 © 2026 SHIKARDOS · Лицензия MIT
