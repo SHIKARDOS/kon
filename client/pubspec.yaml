@@ -1,0 +1,11 @@
+name: kon_protocol
+description: Bi KON client protocol — X25519 key agreement, HKDF-SHA256, AES-256-GCM envelopes and the KON-ID.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.5.4 <4.0.0'
+dependencies:
+  crypto: ^3.0.7
+  cryptography: ^2.9.0
+dev_dependencies:
+  test: ^1.25.0

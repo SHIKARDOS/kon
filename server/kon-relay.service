@@ -1,0 +1,12 @@
+[Unit]
+Description=SHIKARDOS KON relay (Key-Only Network)
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/kon
+ExecStart=/opt/kon/venv/bin/uvicorn kon_relay:app --host 127.0.0.1 --port 8000 --no-access-log --log-level warning
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
