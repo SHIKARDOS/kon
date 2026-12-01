@@ -12,7 +12,7 @@ void main() {
     expect(id.privateKey, hasLength(32));
     expect(id.publicKey, hasLength(32));
     expect(RegExp(r'^[0-9a-f]{32}$').hasMatch(id.konId), isTrue);
-    expect(id.link, startsWith('bikon://connect?key='));
+    expect(id.link, startsWith('kon://connect?key='));
     // Ссылка несёт тот же публичный ключ.
     expect(KonIdentity.publicKeyFromLink(id.link), id.publicKey);
   });
@@ -36,8 +36,8 @@ void main() {
   test('publicKeyFromLink отсеивает мусор', () {
     expect(KonIdentity.publicKeyFromLink('not a link'), isNull);
     expect(KonIdentity.publicKeyFromLink('https://example.com?key=abc'), isNull);
-    expect(KonIdentity.publicKeyFromLink('bikon://connect?key=abc'), isNull, reason: 'не 32 байта');
-    expect(KonIdentity.publicKeyFromLink('bikon://connect'), isNull);
+    expect(KonIdentity.publicKeyFromLink('kon://connect?key=abc'), isNull, reason: 'не 32 байта');
+    expect(KonIdentity.publicKeyFromLink('kon://connect'), isNull);
   });
 
   test('KonContact: из ключа и ссылки — один и тот же ID', () async {

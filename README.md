@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="images/kon-logo.png" alt="Bi KON — bilateral key-only network" width="620">
+  <img src="images/kon-logo.png" alt="SHALASH — Key-Only Network" width="620">
 </p>
 
-<h1 align="center">Bi KON</h1>
+<h1 align="center">SHALASH (KON Protocol)</h1>
 
 <p align="center"><b>An end-to-end encrypted messenger with no phone number.<br>
 A person is known by a key, not by a SIM card.</b></p>
 
 <p align="center">
-  <a href="https://github.com/SHIKARDOS/shikardos-audio/releases/latest"><b>⬇ Download SHIKARDOS (Bi KON inside)</b></a> ·
+  <a href="https://github.com/SHIKARDOS/shikardos-audio/releases/latest"><b>⬇ Download SHIKARDOS (SHALASH inside)</b></a> ·
   <a href="https://shikardos.net">shikardos.net</a>
 </p>
 
@@ -18,7 +18,7 @@ A person is known by a key, not by a SIM card.</b></p>
 
 No phone number. No e-mail. No account server that reads your messages. No subscription, no ads, no tracking.
 
-`Bi` — **bilateral**: a conversation is always one-to-one, and the keys belong to those two people only.
+`SHALASH` — **Secure Hidden Asymmetric Link & Audio Shelter Hub**, the messenger inside SHIKARDOS.
 `KON` — **Key-Only Network**.
 
 This repository contains the **actual protocol implementation**: the relay that carries the packets, and the
@@ -95,7 +95,7 @@ day the code lands.
 - **Double Ratchet** — a new key for every message, so a leaked key cannot open earlier messages.
 - **Post-quantum key exchange** — hybrid X25519 + ML-KEM (Kyber), so a future quantum computer cannot
   decrypt what is recorded today.
-- **Bi KON on Windows** — the same messenger inside the Windows build of the player (in progress).
+- **SHALASH on Windows** — the same messenger inside the Windows build of the player (in progress).
 - **Group chats** — today the network is strictly one-to-one.
 ## What is deliberately not in this repository
 

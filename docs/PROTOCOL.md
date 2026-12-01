@@ -1,8 +1,8 @@
-# Bi KON — wire protocol
+# KON — wire protocol
 
 **🌐 Language:** [English](PROTOCOL.md) · [Русский](PROTOCOL.ru.md)
 
-This document describes what actually travels between a Bi KON client and a relay: the WebSocket messages,
+This document describes what actually travels between a KON client and a relay: the WebSocket messages,
 the encrypted payload, and the inner envelope. It matches the code in [`client/`](../client) and
 [`server/kon_relay.py`](../server/kon_relay.py) — if the code and this page disagree, the code is right and
 the page is a bug.
@@ -18,7 +18,7 @@ Version: **1** (SHIKARDOS 1.2.7, 30 November 2026).
 | Private key | 32 random bytes, kept on the device (secure storage) |
 | Public key | X25519 public key, 32 bytes |
 | KON-ID | first 32 hex characters of `SHA-256(public key)` |
-| Invite link | `bikon://connect?key=<base64url(public key)>&name=<url-encoded name>` |
+| Invite link | `kon://connect?key=<base64url(public key)>&name=<url-encoded name>` |
 
 The relay routes by KON-ID. It never learns a phone number, an e-mail, or a private key.
 

@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="images/kon-logo.png" alt="Bi KON — двусторонняя сеть только на ключах" width="620">
+  <img src="images/kon-logo.png" alt="SHALASH — сеть только на ключах" width="620">
 </p>
 
-<h1 align="center">Bi KON</h1>
+<h1 align="center">SHALASH (KON Protocol)</h1>
 
 <p align="center"><b>Мессенджер со сквозным шифрованием, без номера телефона.<br>
 Человека узнают по ключу, а не по сим-карте.</b></p>
 
 <p align="center">
-  <a href="https://github.com/SHIKARDOS/shikardos-audio/releases/latest"><b>⬇ Скачать SHIKARDOS (Bi KON внутри)</b></a> ·
+  <a href="https://github.com/SHIKARDOS/shikardos-audio/releases/latest"><b>⬇ Скачать SHIKARDOS (SHALASH внутри)</b></a> ·
   <a href="https://shikardos.net">shikardos.net</a>
 </p>
 
@@ -18,7 +18,7 @@
 
 Без номера телефона. Без почты. Без сервера, который читает переписку. Без подписки, рекламы и слежки.
 
-`Bi` — **bilateral**, двусторонняя: разговор всегда один на один, и ключи есть только у этих двоих.
+`SHALASH` — **Secure Hidden Asymmetric Link & Audio Shelter Hub**, мессенджер внутри SHIKARDOS.
 `KON` — **Key-Only Network**, сеть только на ключах.
 
 В этом репозитории — **настоящая реализация протокола**: ретранслятор, который носит пакеты, и шифрование
@@ -97,7 +97,7 @@ dart test
 - **Double Ratchet** — новый ключ на каждое сообщение: утёкший ключ не откроет прошлую переписку.
 - **Постквантовый обмен ключами** — гибрид X25519 + ML-KEM (Kyber), чтобы будущий квантовый компьютер
   не расшифровал то, что записано сегодня.
-- **Bi KON на Windows** — тот же мессенджер внутри Windows-сборки плеера (в работе).
+- **SHALASH на Windows** — тот же мессенджер внутри Windows-сборки плеера (в работе).
 - **Групповые чаты** — сегодня сеть строго один на один.
 ## Чего здесь намеренно нет
 

@@ -6,7 +6,7 @@ import 'package:cryptography/cryptography.dart';
 
 /// Личность KON — криптографическая пара ключей человека и всё, что из неё
 /// выводится: короткий KON-ID для маршрутизации на сервере и ссылка
-/// `bikon://connect?key=…` для добавления контакта (QR-код или текст).
+/// `kon://connect?key=…` для добавления контакта (QR-код или текст).
 ///
 /// Приватный ключ — 32 байта X25519 (уже «выправленные», как их отдаёт
 /// `X25519.newKeyPairFromSeed`). Публичный — 32 байта. Пара живёт на
@@ -30,11 +30,11 @@ class KonIdentity {
   /// Короткий идентификатор для маршрутизации: 32 hex-знака.
   final String konId;
 
-  /// Ссылка-приглашение: `bikon://connect?key=<publicKey в base64url>`.
+  /// Ссылка-приглашение: `kon://connect?key=<publicKey в base64url>`.
   final String link;
 
-  static const String scheme = 'bikon';
-  static const String _linkPrefix = 'bikon://connect?key=';
+  static const String scheme = 'kon';
+  static const String _linkPrefix = 'kon://connect?key=';
 
   /// Свежая пара ключей при первом запуске KON.
   static Future<KonIdentity> generate() async {
@@ -81,7 +81,7 @@ class KonIdentity {
     }
   }
 
-  /// Ссылка-приглашение с именем: `bikon://connect?key=…&name=Петя`.
+  /// Ссылка-приглашение с именем: `kon://connect?key=…&name=Петя`.
   static String linkWithName(List<int> publicKey, String name) {
     final base = linkFromPublicKey(publicKey);
     final imya = name.trim();
