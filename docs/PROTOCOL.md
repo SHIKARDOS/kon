@@ -99,7 +99,7 @@ A plaintext that is not JSON is treated as a legacy `msg`.
 ## 8. Files
 
 Files are streamed **directly between the two devices** over a WebRTC data channel; the relay only carries
-the encrypted `p2p` signalling. A file may be up to 1 TB; it is cut into 64 KB chunks, each sent as its own
+the encrypted `p2p` signalling. A file may be up to 1 TB; it is cut into 256 KB chunks, each sent as its own
 encrypted `file` envelope. Anything above 10 MB starts with `file_offer` and waits for `file_ok`.
 
 ## 9. Calls

@@ -83,7 +83,7 @@ open a packet, corrupted ciphertext fails, every message gets a new nonce, and t
 
 ## Limits that are part of the design
 
-- A file may be up to **1 TB** — streamed in 64 KB chunks directly between the two devices, never stored on the relay.
+- A file may be up to **1 TB** — streamed in 256 KB chunks directly between the two devices, never stored on the relay.
 - Anything above **10 MB** asks the recipient first: *Accept / Decline*. Nobody pushes gigabytes into your phone without asking.
 - The connection is checked every 20 seconds (ping/pong); a silent socket is reconnected instead of pretending to be alive.
 
