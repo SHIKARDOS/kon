@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="images/kon-logo.png" alt="SHALASH — Key-Only Network" width="620">
+  <img src="images/kon-logo-2026.png" alt="SHALASH — Key-Only Network" width="620">
 </p>
 
 <h1 align="center">SHALASH (KON Protocol)</h1>
