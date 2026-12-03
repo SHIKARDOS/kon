@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -31,6 +32,14 @@ import urllib.request
 from typing import Dict
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+import secrets
+from collections import deque
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives import serialization as _ser
 
 app = FastAPI(title="SHIKARDOS KON Relay Server")
 
@@ -38,9 +47,42 @@ DB_PATH = "/opt/kon/kon_buffer.db"
 TTL_SECONDS = 7 * 24 * 3600        # оффлайн-пакет живёт максимум 7 дней
 MAX_PAYLOAD = 1024 * 1024        # 1 МБ на пакет: кусок вложения после base64
 
+# БЛОБ-КАНАЛ: отдельное хранилище для больших файлов (музыка, видео).
+#
+# Почему отдельно: байты файла нельзя гонять через SQLite-очередь сообщений —
+# 12 МБ это ~47 записей по 466 КБ, и релей от этого вставал (03.12.2026).
+# Блоб лежит ФАЙЛОМ на диске, только шифротекст (сам файл шифруется на клиенте
+# случайным ключом, ключ едет в сообщении — сервер его не видит). Храним TTL
+# дней, потом стираем.
+BLOB_DIR = "/opt/kon/blobs"
+MAX_BLOB = 2 * 1024 * 1024 * 1024   # 2 ГБ на файл
+BLOB_CHUNK = 512 * 1024
+import os as _os
+_os.makedirs(BLOB_DIR, exist_ok=True)
+
+
+def _ok_blob(bid: str) -> bool:
+    """Имя блоба — только шестнадцатеричные, чтобы никто не полез в другие файлы."""
+    return bool(re.fullmatch(r"[a-f0-9]{16,64}", bid or ""))
+
+
+def _blob_putit(bid: str, data: bytes, offset: int) -> None:
+    path = _os.path.join(BLOB_DIR, bid)
+    if offset == 0:
+        with open(path, "wb") as f:
+            f.write(data)
+    else:
+        with open(path, "r+b") as f:
+            f.seek(offset)
+            f.write(data)
+
+
 # RuStore Push. Токен сервиса — ТОЛЬКО из окружения, в код не пишем.
 RUSTORE_PROJECT = os.environ.get("KON_RUSTORE_PROJECT", "aM7chwiQrJbcEwfTR5OgRj1jq1TwVUKp")
 RUSTORE_TOKEN = os.environ.get("KON_RUSTORE_TOKEN", "")
+
+# Google-пуш (FCM v1): ключ службы лежит только на сервере, в код не вписан.
+FCM_KEY_PATH = os.environ.get("KON_FCM_KEY", "/opt/kon/shalash-fcm.json")
 
 # TURN (coturn) — временные учётные данные по схеме REST.
 #
@@ -54,6 +96,65 @@ RUSTORE_TOKEN = os.environ.get("KON_RUSTORE_TOKEN", "")
 TURN_SECRET = os.environ.get("KON_TURN_SECRET", "")
 TURN_HOST = os.environ.get("KON_TURN_HOST", "kon.shikardos.net")
 TURN_TTL = int(os.environ.get("KON_TURN_TTL", "3600"))
+
+# АВТОРИЗАЦИЯ СОЕДИНЕНИЙ (03.12.2026).
+# KON-ID — публичный (он в ссылке-приглашении), поэтому одного знания ID мало:
+# клиент должен доказать, что владеет ПРИВАТНЫМ ключом. Схема:
+#   1) сервер шлёт свой эфемерный X25519-ключ (challenge);
+#   2) клиент считает общий секрет DH(свой приватный, ключ сервера);
+#   3) клиент шлёт HMAC(общий секрет, "kon-auth-v1" + KON-ID) и свой публичный ключ;
+#   4) сервер проверяет SHA256(pk)[:32] == KON-ID и сверяет HMAC.
+# Так подключиться «по чужому ID» больше нельзя.
+AUTH_TIMEOUT = 10.0
+AUTH_PROOF_TAG = b"kon-auth-v1"
+
+# Короткоживущие токены для /turn: выдаются ТОЛЬКО после авторизации.
+_tokens: dict[str, tuple[str, float]] = {}
+TOKEN_TTL = 300.0
+
+# Лимиты: не больше 60 пакетов за 10 секунд от одного отправителя.
+_send_history: dict[str, deque] = {}
+SEND_LIMIT = 60
+SEND_WINDOW = 10.0
+
+# Предел очереди на ОДНОГО получателя — чтобы сервер не забили мусором.
+QUEUE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _auth_proof(pk: bytes, priv: X25519PrivateKey, kon_id: str, proof_b64: str) -> bool:
+    if len(pk) != 32:
+        return False
+    if hashlib.sha256(pk).hexdigest()[:32] != kon_id:
+        return False
+    try:
+        shared = priv.exchange(X25519PublicKey.from_public_bytes(pk))
+        expected = hmac.new(
+            shared, AUTH_PROOF_TAG + kon_id.encode("utf-8"), hashlib.sha256
+        ).digest()
+        got = base64.b64decode(proof_b64 or "")
+        return hmac.compare_digest(expected, got)
+    except Exception:
+        return False
+
+
+def _rate_ok(kon_id: str) -> bool:
+    now = time.time()
+    dq = _send_history.setdefault(kon_id, deque())
+    while dq and now - dq[0] > SEND_WINDOW:
+        dq.popleft()
+    if len(dq) >= SEND_LIMIT:
+        return False
+    dq.append(now)
+    return True
+
+
+def _queue_ok(recipient: str) -> bool:
+    with _db_lock:
+        row = _db.execute(
+            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM queue WHERE recipient_id = ?",
+            (recipient,),
+        ).fetchone()
+    return (row[0] if row else 0) < QUEUE_LIMIT_BYTES
 
 _db = sqlite3.connect(DB_PATH, check_same_thread=False)
 _db_lock = threading.Lock()
@@ -85,7 +186,7 @@ def _init() -> None:
         # получатель не мог расшифровать пакет от незнакомого человека и
         # выбрасывал его — из-за этого звонок «не доходил», пока оба не
         # добавят друг друга вручную. Секрета в ключе нет (он и так ездит в
-        # ссылке kon://connect), но и роли серверу он не даёт: сервер
+        # ссылке bikon://connect), но и роли серверу он не даёт: сервер
         # по-прежнему видит только конверт.
         try:
             _db.execute("ALTER TABLE queue ADD COLUMN pk TEXT")
@@ -101,10 +202,43 @@ def _init() -> None:
             )
             """
         )
+        # Токены Google (FCM) — второй канал пробуждения (Юрий, 01.12.2026).
+        _db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fcm_tokens (
+                kon_id     TEXT PRIMARY KEY,
+                token      TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
         _db.commit()
 
 
+def _blob_chistka() -> None:
+    """Стереть блобы старше TTL — раз в час. Не блокирует цикл."""
+    now = time.time()
+    try:
+        for imya in _os.listdir(BLOB_DIR):
+            p = _os.path.join(BLOB_DIR, imya)
+            try:
+                if now - _os.stat(p).st_mtime > TTL_SECONDS:
+                    _os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _blob_chistka_cikl() -> None:
+    _blob_chistka()
+    threading.Timer(3600, _blob_chistka_cikl).start()
+
+
 def _save(msg_id: str, recipient: str, sender: str, payload: str, pk: str | None = None) -> None:
+    if not _queue_ok(recipient):
+        print(f"[limit] очередь {recipient} переполнена — пакет не сохранён", flush=True)
+        return
     with _db_lock:
         _db.execute(
             "INSERT OR IGNORE INTO queue "
@@ -169,10 +303,91 @@ def _push_token(kon_id: str) -> str | None:
     return row[0] if row else None
 
 
+def _save_fcm_token(kon_id: str, token: str) -> None:
+    with _db_lock:
+        _db.execute(
+            "INSERT OR REPLACE INTO fcm_tokens (kon_id, token, updated_at) "
+            "VALUES (?, ?, ?)",
+            (kon_id, token, int(time.time())),
+        )
+        _db.commit()
+
+
+def _fcm_token(kon_id: str) -> str | None:
+    with _db_lock:
+        row = _db.execute(
+            "SELECT token FROM fcm_tokens WHERE kon_id = ?", (kon_id,)
+        ).fetchone()
+    return row[0] if row else None
+
+
+def _fcm_poslat(token: str, title: str, body: str, data: dict) -> bool:
+    """Послать через Google FCM v1. False — не вышло, тогда пробуем RuStore."""
+    try:
+        from google.auth.transport.requests import Request
+        from google.oauth2 import service_account
+        import requests
+    except Exception as e:  # библиотеки не стоят — молча уходим на RuStore
+        print(f"[push] FCM: нет библиотек ({e})", flush=True)
+        return False
+    try:
+        cred = service_account.Credentials.from_service_account_file(
+            FCM_KEY_PATH,
+            scopes=["https://www.googleapis.com/auth/firebase.messaging"],
+        )
+        cred.refresh(Request())
+        url = (
+            "https://fcm.googleapis.com/v1/projects/"
+            f"{cred.project_id}/messages:send"
+        )
+        # ИМЯ ПОЛЯ «ОТ КОГО» — НЕ `from` (Юрий, 01.12.2026, вечер).
+        # Google считает `from` зарезервированным ключом data-сообщения и
+        # отвечает 400 «Invalid data payload key: from». Из-за этого НИ ОДИН
+        # push через FCM не доходил (в журнале релея — одни 400), и закрытый
+        # телефон молчал. Поле зовётся `ot`; приложение читает и старое `from`.
+        soobshchenie = {
+            "message": {
+                "token": token,
+                "data": {k: str(v) for k, v in data.items()},
+                "android": {
+                    "priority": "HIGH",
+                    "ttl": "120s",
+                },
+            }
+        }
+        # ЗВОНОК — только data, без блока notification: иначе Android сам
+        # покажет шторку и НЕ разбудит наш код, когда приложение убито.
+        # Сообщение — с notification: пусть человек видит обычное уведомление.
+        if str(data.get("type", "")) != "call":
+            soobshchenie["message"]["notification"] = {"title": title, "body": body}
+            soobshchenie["message"]["android"]["notification"] = {
+                "title": title,
+                "body": body,
+            }
+        otvet = requests.post(
+            url,
+            json=soobshchenie,
+            headers={"Authorization": f"Bearer {cred.token}"},
+            timeout=10,
+        )
+        print(f"[push] FCM: {otvet.status_code} {otvet.text[:200]}", flush=True)
+        return otvet.status_code == 200
+    except Exception as e:
+        print(f"[push] FCM: ОШИБКА {e}", flush=True)
+        return False
+
+
 def _send_push_sync(kon_id: str, title: str, body: str, data: dict) -> None:
-    """Отправить push через RuStore. Молча: без токена/настройки — ничего."""
+    """Отправить push. Сначала Google (FCM), затем RuStore — что есть у людей."""
+    fcm = _fcm_token(kon_id)
+    if fcm and _fcm_poslat(fcm, title, body, data):
+        return
     token = _push_token(kon_id)
-    if not token or not RUSTORE_TOKEN:
+    if not token:
+        print(f"[push] {kon_id}: токена нет — будить нечем", flush=True)
+        return
+    if not RUSTORE_TOKEN:
+        print("[push] KON_RUSTORE_TOKEN не задан — push выключен", flush=True)
         return
     payload = json.dumps({
         "message": {
@@ -196,9 +411,11 @@ def _send_push_sync(kon_id: str, title: str, body: str, data: dict) -> None:
         method="POST",
     )
     try:
-        urllib.request.urlopen(req, timeout=10).read()
-    except Exception:
-        pass
+        otvet = urllib.request.urlopen(req, timeout=10)
+        telo = otvet.read()[:300]
+        print(f"[push] {kon_id}: RuStore ответил {otvet.status} {telo!r}", flush=True)
+    except Exception as e:
+        print(f"[push] {kon_id}: ОШИБКА {e}", flush=True)
 
 
 async def _send_push(kon_id: str, title: str, body: str, data: dict) -> None:
@@ -209,19 +426,121 @@ async def _send_push(kon_id: str, title: str, body: str, data: dict) -> None:
         pass
 
 
+# Когда получателя в последний раз будили звонком: {kon_id: время}.
+# Звонящий повторяет приглашение каждые 4 секунды, пока ждёт ответа (это
+# единственный способ дозвониться в закрытое приложение: приглашение
+# короткоживущее и в буфер не кладётся). Будить устройство на каждый повтор
+# нельзя — на один звонок пришёл бы десяток уведомлений. Будим раз в 8 секунд.
+_budili_zvonkom: dict[str, float] = {}
+_SHAG_ZVONKA = 8.0
+
+
+def _budi_zvonkom(to: str, ot: str) -> None:
+    now = time.time()
+    if now - _budili_zvonkom.get(to, 0.0) < _SHAG_ZVONKA:
+        return
+    _budili_zvonkom[to] = now
+    asyncio.create_task(_send_push(
+        to, "SHALASH", "Новое сообщение", {"type": "call"},
+    ))
+
+
+@app.websocket("/blob/{kon_id}")
+async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
+    """Блоб-канал: бинарные кадры, мимо SQLite. Один человек — один поток."""
+    await ws.accept()
+    upload = None  # {"id": bid, "f": fileobj, "size": int, "got": int}
+    try:
+        while True:
+            m = await ws.receive()
+            if m["type"] == "websocket.disconnect":
+                break
+            if m.get("bytes") is not None:
+                if upload is not None:
+                    data = m["bytes"]
+                    _blob_putit(upload["id"], data, upload["got"])
+                    upload["got"] += len(data)
+                    if upload["got"] >= upload["size"]:
+                        await ws.send_text(json.dumps({"type": "blob_ok", "blob_id": upload["id"]}))
+                        print(f"[blob] {kon_id}: принят {upload['id']} {upload['size']} Б", flush=True)
+                        upload = None
+                continue
+            text = m.get("text")
+            if text is None:
+                continue
+            try:
+                d = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            t = d.get("type")
+
+            if t == "blob_put":
+                bid = d.get("blob_id", "")
+                size = int(d.get("size", 0) or 0)
+                offset = int(d.get("offset", 0) or 0)
+                if not _ok_blob(bid) or size <= 0 or size > MAX_BLOB or offset < 0 or offset > size:
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
+                    continue
+                f = open(_os.path.join(BLOB_DIR, bid), "r+b" if offset else "wb")
+                if offset:
+                    f.seek(offset)
+                upload = {"id": bid, "f": f, "size": size, "got": offset}
+
+            elif t == "blob_stat":
+                bid = d.get("blob_id", "")
+                if not _ok_blob(bid):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
+                    continue
+                path = _os.path.join(BLOB_DIR, bid)
+                razmer = _os.path.getsize(path) if _os.path.exists(path) else 0
+                await ws.send_text(json.dumps({"type": "blob_stat", "blob_id": bid, "size": razmer}))
+
+            elif t == "blob_get":
+                bid = d.get("blob_id", "")
+                if not _ok_blob(bid):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
+                    continue
+                path = _os.path.join(BLOB_DIR, bid)
+                if not _os.path.exists(path):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "missing"}))
+                    continue
+                offset = int(d.get("offset", 0) or 0)
+                length = int(d.get("length", 0) or 0)
+                with open(path, "rb") as f:
+                    f.seek(offset)
+                    chunk = f.read(length) if length > 0 else f.read()
+                await ws.send_bytes(chunk)
+                await ws.send_text(json.dumps({
+                    "type": "blob_end", "blob_id": bid,
+                    "size": _os.path.getsize(path), "offset": offset + len(chunk),
+                }))
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if upload is not None:
+            try:
+                upload["f"].close()
+            except OSError:
+                pass
+
+
 @app.get("/health")
 async def health() -> dict:
     return {"status": "ok", "module": "KON", "online": len(active)}
 
 
 @app.get("/turn")
-async def turn() -> dict:
+async def turn(token: str = "") -> dict:
     """Временные учётные данные для coturn.
 
     Пустой ответ (enabled=false), если секрета нет: приложение тогда молча
     остаётся на STUN, как жило раньше, — и звонки продолжают работать там,
     где и работали.
     """
+    zapis = _tokens.get(token)
+    if not zapis or zapis[1] < time.time():
+        return JSONResponse({"enabled": False, "why": "auth"}, status_code=403)
     if not TURN_SECRET:
         return {"enabled": False}
     username = f"{int(time.time()) + TURN_TTL}:kon"
@@ -245,6 +564,35 @@ async def turn() -> dict:
 @app.websocket("/ws/{kon_id}")
 async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
     await ws.accept()
+    # ---- АВТОРИЗАЦИЯ: докажи владение приватным ключом ----
+    try:
+        priv = X25519PrivateKey.generate()
+        pub = priv.public_key().public_bytes(_ser.Encoding.Raw, _ser.PublicFormat.Raw)
+        await ws.send_text(json.dumps({
+            "type": "auth_need",
+            "srv": base64.b64encode(pub).decode("ascii"),
+        }))
+        raw = await asyncio.wait_for(ws.receive_text(), timeout=AUTH_TIMEOUT)
+        d = json.loads(raw)
+        if d.get("type") != "auth":
+            raise ValueError("первый пакет не auth")
+        pk = base64.b64decode(d.get("pk", ""))
+        if not _auth_proof(pk, priv, kon_id, d.get("proof", "")):
+            await ws.send_text(json.dumps({"type": "auth_fail"}))
+            await ws.close(code=1008)
+            return
+    except Exception:
+        try:
+            await ws.close(code=1008)
+        except Exception:
+            pass
+        return
+    token = secrets.token_hex(16)
+    _tokens[token] = (kon_id, time.time() + TOKEN_TTL)
+    # Чистим просроченные токены.
+    for t in [t for t, (_, exp) in _tokens.items() if exp < time.time()]:
+        _tokens.pop(t, None)
+    await ws.send_text(json.dumps({"type": "auth_ok", "token": token}))
     old = active.get(kon_id)
     if old is not None:
         # Тот же человек подключился заново — старое соединение закрываем.
@@ -270,6 +618,9 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                 to = data.get("to")
                 payload = data.get("payload")
                 ephemeral = bool(data.get("ephemeral", False))
+                # Открытая метка «это вызов»: содержимое зашифровано, но релею
+                # видно, что будить надо звонком (Юрий, 01.12.2026).
+                zvonok = bool(data.get("zvonok", False))
                 # Публичный ключ отправителя: пробрасываем как есть, не проверяя.
                 # Проверяет получатель — он сверяет ключ с KON-ID отправителя.
                 pk = data.get("pk")
@@ -280,7 +631,20 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                     continue
                 if len(payload) > MAX_PAYLOAD:
                     continue
+                if not _rate_ok(kon_id):
+                    print(f"[limit] {kon_id}: слишком часто", flush=True)
+                    continue
                 peer = active.get(to)
+                print(
+                    f"[send] {kon_id} -> {to} online={peer is not None} "
+                    f"ephemeral={ephemeral} zvonok={zvonok} len={len(payload)}",
+                    flush=True,
+                )
+                if zvonok:
+                    print(
+                        f"[call] {kon_id} -> {to} получатель_на_связи={peer is not None}",
+                        flush=True,
+                    )
                 if peer is not None:
                     try:
                         paket = {
@@ -296,16 +660,25 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                         peer = None
                     # Подстраховка: пока нет ACK — пусть полежит в буфере,
                     # вдруг соединение оборвалось сразу после отправки.
-                    if not ephemeral:
+                    # НО только для небольших пакетов. Куски файлов (сотни КБ)
+                    # в базу не пишем: иначе на каждый кусок идёт запись 467 КБ,
+                    # цикл сервера встаёт и канал обрывается (03.12.2026).
+                    if not ephemeral and len(payload) <= 65536:
                         _save(msg_id, to, kon_id, payload, pk)
+                elif zvonok:
+                    # Вызов, а получатель оффлайн: короткоживущий сигнал не
+                    # буферизуем, но будим устройство звонком — иначе закрытый
+                    # телефон молчит (Юрий, 01.12.2026). Повторы приглашения
+                    # всплывают этот же путь — их редят в _budi_zvonkom.
+                    _budi_zvonkom(to, kon_id)
                 elif not ephemeral:
                     _save(msg_id, to, kon_id, payload, pk)
                     # Получатель оффлайн — будим его push-уведомлением.
                     asyncio.create_task(_send_push(
                         to,
-                        "KON",
+                        "SHALASH",
                         "Новое сообщение",
-                        {"type": "message", "from": kon_id},
+                        {"type": "message"},
                     ))
 
             elif typ == "ping":
@@ -318,6 +691,11 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                 tok = data.get("token")
                 if isinstance(tok, str) and tok:
                     _save_push_token(kon_id, tok)
+
+            elif typ == "fcm_token":
+                tok = data.get("token")
+                if isinstance(tok, str) and tok:
+                    _save_fcm_token(kon_id, tok)
 
             elif typ == "ack":
                 msg_id = data.get("msg_id")
@@ -332,3 +710,5 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
 
 
 _init()
+
+_blob_chistka_cikl()
