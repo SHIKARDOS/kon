@@ -45,6 +45,7 @@ app = FastAPI(title="SHIKARDOS KON Relay Server")
 
 DB_PATH = "/opt/kon/kon_buffer.db"
 TTL_SECONDS = 7 * 24 * 3600        # оффлайн-пакет живёт максимум 7 дней
+BLOB_TTL_SECONDS = 3600   # блоб живёт 1 час: нужен только до доставки
 MAX_PAYLOAD = 1024 * 1024        # 1 МБ на пакет: кусок вложения после base64
 
 # БЛОБ-КАНАЛ: отдельное хранилище для больших файлов (музыка, видео).
@@ -52,8 +53,8 @@ MAX_PAYLOAD = 1024 * 1024        # 1 МБ на пакет: кусок вложе
 # Почему отдельно: байты файла нельзя гонять через SQLite-очередь сообщений —
 # 12 МБ это ~47 записей по 466 КБ, и релей от этого вставал (03.12.2026).
 # Блоб лежит ФАЙЛОМ на диске, только шифротекст (сам файл шифруется на клиенте
-# случайным ключом, ключ едет в сообщении — сервер его не видит). Храним TTL
-# дней, потом стираем.
+# случайным ключом, ключ едет в сообщении — сервер его не видит). Храним не более
+# часа; успешное полное скачивание удаляет blob сразу.
 BLOB_DIR = "/opt/kon/blobs"
 MAX_BLOB = 2 * 1024 * 1024 * 1024   # 2 ГБ на файл
 BLOB_CHUNK = 512 * 1024
@@ -66,15 +67,30 @@ def _ok_blob(bid: str) -> bool:
     return bool(re.fullmatch(r"[a-f0-9]{16,64}", bid or ""))
 
 
-def _blob_putit(bid: str, data: bytes, offset: int) -> None:
-    path = _os.path.join(BLOB_DIR, bid)
-    if offset == 0:
-        with open(path, "wb") as f:
-            f.write(data)
-    else:
-        with open(path, "r+b") as f:
-            f.seek(offset)
-            f.write(data)
+def _blob_path(bid: str) -> str:
+    return _os.path.join(BLOB_DIR, bid)
+
+
+def _blob_expire_if_needed(bid: str, now: float | None = None) -> bool:
+    """Return true if present blob is within its hard one-hour lifetime."""
+    path = _blob_path(bid)
+    try:
+        if (time.time() if now is None else now) - _os.stat(path).st_mtime >= BLOB_TTL_SECONDS:
+            _os.remove(path)
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _blob_size(bid: str) -> int:
+    path = _blob_path(bid)
+    if not _blob_expire_if_needed(bid):
+        return 0
+    try:
+        return _os.path.getsize(path)
+    except OSError:
+        return 0
 
 
 # RuStore Push. Токен сервиса — ТОЛЬКО из окружения, в код не пишем.
@@ -222,7 +238,7 @@ def _blob_chistka() -> None:
         for imya in _os.listdir(BLOB_DIR):
             p = _os.path.join(BLOB_DIR, imya)
             try:
-                if now - _os.stat(p).st_mtime > TTL_SECONDS:
+                if now - _os.stat(p).st_mtime > BLOB_TTL_SECONDS:
                     _os.remove(p)
             except OSError:
                 pass
@@ -235,10 +251,10 @@ def _blob_chistka_cikl() -> None:
     threading.Timer(3600, _blob_chistka_cikl).start()
 
 
-def _save(msg_id: str, recipient: str, sender: str, payload: str, pk: str | None = None) -> None:
+def _save(msg_id: str, recipient: str, sender: str, payload: str, pk: str | None = None) -> bool:
     if not _queue_ok(recipient):
         print(f"[limit] очередь {recipient} переполнена — пакет не сохранён", flush=True)
-        return
+        return False
     with _db_lock:
         _db.execute(
             "INSERT OR IGNORE INTO queue "
@@ -247,6 +263,7 @@ def _save(msg_id: str, recipient: str, sender: str, payload: str, pk: str | None
             (msg_id, recipient, sender, payload, int(time.time()), pk),
         )
         _db.commit()
+        return True
 
 
 def _delete(msg_id: str) -> None:
@@ -355,10 +372,10 @@ def _fcm_poslat(token: str, title: str, body: str, data: dict) -> bool:
                 },
             }
         }
-        # ЗВОНОК — только data, без блока notification: иначе Android сам
-        # покажет шторку и НЕ разбудит наш код, когда приложение убито.
+        # ЗВОНОК И ЕГО ОТМЕНА — только data, без блока notification: иначе Android
+        # сам покажет шторку и НЕ разбудит наш код, когда приложение убито.
         # Сообщение — с notification: пусть человек видит обычное уведомление.
-        if str(data.get("type", "")) != "call":
+        if str(data.get("type", "")) not in ("call", "call_cancel"):
             soobshchenie["message"]["notification"] = {"title": title, "body": body}
             soobshchenie["message"]["android"]["notification"] = {
                 "title": title,
@@ -441,7 +458,8 @@ def _budi_zvonkom(to: str, ot: str) -> None:
         return
     _budili_zvonkom[to] = now
     asyncio.create_task(_send_push(
-        to, "SHALASH", "Новое сообщение", {"type": "call"},
+        to, "SHALASH", "Новое сообщение",
+        {"type": "call", "ot": ot, "t": str(int(time.time() * 1000))},
     ))
 
 
@@ -458,10 +476,20 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
             if m.get("bytes") is not None:
                 if upload is not None:
                     data = m["bytes"]
-                    _blob_putit(upload["id"], data, upload["got"])
+                    if upload["got"] + len(data) > upload["size"]:
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "too_large"}))
+                        upload["f"].close()
+                        upload = None
+                        continue
+                    upload["f"].seek(upload["got"])
+                    upload["f"].write(data)
+                    upload["f"].flush()
+                    _os.fsync(upload["f"].fileno())
                     upload["got"] += len(data)
-                    if upload["got"] >= upload["size"]:
-                        await ws.send_text(json.dumps({"type": "blob_ok", "blob_id": upload["id"]}))
+                    _os.utime(_blob_path(upload["id"]), (upload["created_at"], upload["created_at"]))
+                    if upload["got"] == upload["size"]:
+                        upload["f"].close()
+                        await ws.send_text(json.dumps({"type": "blob_ok", "blob_id": upload["id"], "size": upload["size"]}))
                         print(f"[blob] {kon_id}: принят {upload['id']} {upload['size']} Б", flush=True)
                         upload = None
                 continue
@@ -476,23 +504,34 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
 
             if t == "blob_put":
                 bid = d.get("blob_id", "")
-                size = int(d.get("size", 0) or 0)
-                offset = int(d.get("offset", 0) or 0)
+                try:
+                    size = int(d.get("size", 0) or 0)
+                    offset = int(d.get("offset", 0) or 0)
+                except (TypeError, ValueError):
+                    size, offset = 0, -1
                 if not _ok_blob(bid) or size <= 0 or size > MAX_BLOB or offset < 0 or offset > size:
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
                     continue
+                actual = _blob_size(bid)
+                if offset != actual:
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "offset", "size": actual}))
+                    continue
+                if offset > 0 and _os.path.exists(_blob_path(bid)) and not _blob_expire_if_needed(bid):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "expired"}))
+                    continue
+                if upload is not None:
+                    upload["f"].close()
                 f = open(_os.path.join(BLOB_DIR, bid), "r+b" if offset else "wb")
-                if offset:
-                    f.seek(offset)
-                upload = {"id": bid, "f": f, "size": size, "got": offset}
+                f.seek(offset)
+                created_at = _os.stat(_blob_path(bid)).st_mtime if offset else time.time()
+                upload = {"id": bid, "f": f, "size": size, "got": offset, "created_at": created_at}
 
             elif t == "blob_stat":
                 bid = d.get("blob_id", "")
                 if not _ok_blob(bid):
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
                     continue
-                path = _os.path.join(BLOB_DIR, bid)
-                razmer = _os.path.getsize(path) if _os.path.exists(path) else 0
+                razmer = _blob_size(bid)
                 await ws.send_text(json.dumps({"type": "blob_stat", "blob_id": bid, "size": razmer}))
 
             elif t == "blob_get":
@@ -500,26 +539,50 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
                 if not _ok_blob(bid):
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
                     continue
-                path = _os.path.join(BLOB_DIR, bid)
-                if not _os.path.exists(path):
+                path = _blob_path(bid)
+                if not _blob_expire_if_needed(bid):
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "missing"}))
                     continue
-                offset = int(d.get("offset", 0) or 0)
-                length = int(d.get("length", 0) or 0)
+                try:
+                    offset = int(d.get("offset", 0) or 0)
+                    length = int(d.get("length", 0) or 0)
+                except (TypeError, ValueError):
+                    offset, length = -1, -1
+                size = _blob_size(bid)
+                if offset < 0 or offset > size or length < 0:
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "range", "size": size}))
+                    continue
                 with open(path, "rb") as f:
                     f.seek(offset)
                     chunk = f.read(length) if length > 0 else f.read()
+                # Guard against races with expiry or an external deletion.
+                if not chunk and size > 0 and offset < size:
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "missing"}))
+                    continue
                 await ws.send_bytes(chunk)
+                next_offset = offset + len(chunk)
                 await ws.send_text(json.dumps({
                     "type": "blob_end", "blob_id": bid,
-                    "size": _os.path.getsize(path), "offset": offset + len(chunk),
+                    "size": size, "offset": next_offset,
+                    "complete": next_offset >= size,
                 }))
+
+            elif t == "blob_done":
+                bid = d.get("blob_id", "")
+                if _ok_blob(bid):
+                    # Client confirms it assembled all ranges; otherwise the TTL
+                    # remains the fallback if the connection dies mid-transfer.
+                    try:
+                        _os.remove(_blob_path(bid))
+                    except OSError:
+                        pass
 
     except WebSocketDisconnect:
         pass
     finally:
         if upload is not None:
             try:
+                upload["f"].flush()
                 upload["f"].close()
             except OSError:
                 pass
@@ -621,6 +684,10 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                 # Открытая метка «это вызов»: содержимое зашифровано, но релею
                 # видно, что будить надо звонком (Юрий, 01.12.2026).
                 zvonok = bool(data.get("zvonok", False))
+                # Открытая метка «вызов окончен/отменён»: релею видно, что
+                # закрытому получателю надо послать push ОТМЕНЫ, чтобы нативный
+                # рингтон гасился без пробуждения Flutter (Юрий, 04.12.2026).
+                otmena = bool(data.get("otmena", False))
                 # Публичный ключ отправителя: пробрасываем как есть, не проверяя.
                 # Проверяет получатель — он сверяет ключ с KON-ID отправителя.
                 pk = data.get("pk")
@@ -645,6 +712,7 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                         f"[call] {kon_id} -> {to} получатель_на_связи={peer is not None}",
                         flush=True,
                     )
+                accepted = ephemeral and not zvonok and not otmena
                 if peer is not None:
                     try:
                         paket = {
@@ -656,6 +724,7 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                         if pk:
                             paket["pk"] = pk
                         await peer.send_text(json.dumps(paket))
+                        accepted = True
                     except Exception:
                         peer = None
                     # Подстраховка: пока нет ACK — пусть полежит в буфере,
@@ -664,15 +733,28 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                     # в базу не пишем: иначе на каждый кусок идёт запись 467 КБ,
                     # цикл сервера встаёт и канал обрывается (03.12.2026).
                     if not ephemeral and len(payload) <= 65536:
-                        _save(msg_id, to, kon_id, payload, pk)
+                        accepted = _save(msg_id, to, kon_id, payload, pk) or accepted
+                    elif ephemeral:
+                        accepted = True
                 elif zvonok:
+                    accepted = True  # ephemeral call invitation was handled and push scheduled
                     # Вызов, а получатель оффлайн: короткоживущий сигнал не
                     # буферизуем, но будим устройство звонком — иначе закрытый
                     # телефон молчит (Юрий, 01.12.2026). Повторы приглашения
                     # всплывают этот же путь — их редят в _budi_zvonkom.
                     _budi_zvonkom(to, kon_id)
+                elif otmena:
+                    # Отмена/отбой вызова, а получатель оффлайн: будим устройство
+                    # push-ем ОТМЕНЫ (а не нового звонка). Сам сигнал буферизуем,
+                    # чтобы Flutter дочитал его, когда поднимется (Юрий, 04.12.2026).
+                    if not ephemeral:
+                        accepted = _save(msg_id, to, kon_id, payload, pk)
+                    asyncio.create_task(_send_push(
+                        to, "SHALASH", "",
+                        {"type": "call_cancel", "ot": kon_id, "t": str(int(time.time() * 1000))},
+                    ))
                 elif not ephemeral:
-                    _save(msg_id, to, kon_id, payload, pk)
+                    accepted = _save(msg_id, to, kon_id, payload, pk)
                     # Получатель оффлайн — будим его push-уведомлением.
                     asyncio.create_task(_send_push(
                         to,
@@ -680,6 +762,8 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                         "Новое сообщение",
                         {"type": "message"},
                     ))
+                if accepted and msg_id:
+                    await ws.send_text(json.dumps({"type": "send_ack", "msg_id": msg_id}))
 
             elif typ == "ping":
                 # Стук сердца: приложение проверяет, жив ли канал на самом деле.

@@ -1,0 +1,91 @@
+# KOVCHEG × SHALASH — Security Roadmap, Edition 5.0
+
+**Status source:** `C:\ShikardosAudioWork\KOVCHEG_ROADMAP.md`, updated 2026-12-05. This repository copy summarizes the current project status. Completion is asserted only for a stage whose stated live acceptance tests passed. A roadmap is not an independent cryptographic audit or a promise that every app build or server deployment has identical behavior.
+
+## Current status at a glance
+
+| Stage | Focus | Status |
+|---|---|---|
+| 1 | Calls and cold start | **Complete — live acceptance passed 2026-12-05** |
+| 2 | Hybrid photo/media delivery: encrypted P2P + relay Blob | **In progress** |
+| 3 | Local and server hardening | Planned |
+| 4 | Post-quantum Double Ratchet | Planned |
+| 5 | Native isolation and further research | Planned |
+
+The acceptance bench named by the project is HONOR X80 Pro Max + HUAWEI MatePad T. Stage 1 was closed after successful live testing between HONOR and HUAWEI.
+
+## Stage 1 — Calls and cold start: COMPLETE
+
+The project roadmap marks the following as accepted:
+
+- Full-screen incoming-call screen layout, including centering and the third incoming-call button.
+- Native ringtone/notification dismissal when a call is cancelled: the `call_cancel` push stops `STREAM_ALARM` without waking Flutter.
+- Ringtone auto-stop after 45 seconds.
+- Live call scenarios between HONOR and HUAWEI completed without failures.
+
+**Closure date:** 2026-12-05. This is a project-reported live acceptance result, not an independent audit of all Android versions, networks, or devices.
+
+## Stage 2 — Hybrid photo/media delivery (P2P + Blob): IN PROGRESS
+
+Goals:
+
+- Direct encrypted P2P using WebRTC DataChannel, with live transfer progress.
+- Relay Blob fallback for transit when direct P2P is unavailable, with a **one-hour configured transit TTL** and offset/resume after interruption.
+- Honest delivery acknowledgement: transition `pending → sent` only after relay delivery confirmation.
+
+### Relay implementation notes
+
+The relay source in [`server/kon_relay.py`](server/kon_relay.py) currently defines:
+
+- `BLOB_TTL_SECONDS = 3600` — a one-hour Blob retention period;
+- `TTL_SECONDS = 7 * 24 * 3600` — a separate maximum lifetime for offline message packets in SQLite;
+- a periodic Blob cleanup function that, in the current source, compares file age with `TTL_SECONDS`, not `BLOB_TTL_SECONDS`.
+
+This discrepancy matters: **the source declares the one-hour Blob TTL, but its cleanup loop currently checks the seven-day message TTL.** Do not describe effective deletion of relay Blob files after exactly one hour as verified for this source revision until the cleanup condition and the deployed server are reconciled and tested. TTL or file removal is not proof of physical erasure from backups/storage media. No server correction is made as part of this documentation update.
+
+## Stage 3 — Local and server hardening: PLANNED
+
+- Move keys and conversation data out of ordinary SharedPreferences into protected storage.
+- Harden relay authorization (`auth_need → proof → auth_ok`) and bind ACK handling strictly to the intended recipient/message.
+- Crypto-shredding: master key in Android Keystore/StrongBox and emergency wipe behavior.
+
+## Stage 4 — Post-quantum Double Ratchet: PLANNED
+
+- Double Ratchet, aiming for Forward Secrecy and Post-Compromise Security.
+- Hybrid X25519 + ML-KEM-768 key establishment.
+- Sealed Sender to reduce exposure of sender KON-ID to the relay.
+
+These are future goals, not current guarantees. Post-quantum protection is not claimed for current traffic.
+
+## Stage 5 — Native isolation and further research: PLANNED
+
+- Native C++ handling with `mlock()` and `explicit_bzero()` for key and ratchet state.
+- Transactional One-Time Pad research (reciprocal read and Commit-Before-Wipe).
+- Experimental “Whisper in FLAC” steganographic channel using low bits of 24-bit audio.
+
+Research proposals are not described as shipped or validated product capabilities.
+
+## Public status vocabulary
+
+- **Working now:** only behavior implemented and verified for the relevant build/deployment.
+- **Live-validated:** the stage acceptance test recorded by the project passed on the stated device bench.
+- **In progress:** implementation/testing is ongoing; no completion claim.
+- **Planned:** future goal, without a delivery-date promise.
+
+## Security and verification boundaries
+
+- Relay and network operators may observe connection IP addresses, KON-ID routing information, timing, and packet sizes.
+- Message confidentiality depends on correct client implementation, endpoint security, key handling, and the exact released build.
+- The one-hour Blob TTL is a configured target in source; effective cleanup currently needs reconciliation and deployment-level verification as noted above.
+- SQLite offline packet retention (up to 7 days) is distinct from Blob-file retention.
+- TTL does not establish secure deletion from backups, filesystem journals, or storage media.
+- No independent cryptographic audit, certification, or universal anonymity claim is made.
+
+## References
+
+- Relay source: [`server/kon_relay.py`](server/kon_relay.py)
+- Relay notes: [`server/README.md`](server/README.md)
+- Public security overview: [`PUBLIC_SECURITY.md`](PUBLIC_SECURITY.md)
+- Security policy: [`SECURITY.md`](SECURITY.md)
+
+**Edition 5.0 · status snapshot: 2026-12-05.** Update this roadmap with implementation and test evidence when a stage changes state.
