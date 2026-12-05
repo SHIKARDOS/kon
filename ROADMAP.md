@@ -35,13 +35,9 @@ Goals:
 
 ### Relay implementation notes
 
-The relay source in [`server/kon_relay.py`](server/kon_relay.py) currently defines:
+The relay source in [`server/kon_relay.py`](server/kon_relay.py) currently defines `BLOB_TTL_SECONDS = 3600` (one hour) and a separate `TTL_SECONDS = 7 * 24 * 3600` (offline message queue, up to seven days). Blob expiry is checked by `_blob_expire_if_needed` and `_blob_size`; those helpers enforce the one-hour age limit for Blob reads/status and uploads. The periodic cleanup loop also compares file age with `BLOB_TTL_SECONDS`. During active upload, the original creation time is preserved across chunks so that chunk writes do not restart the one-hour clock.
 
-- `BLOB_TTL_SECONDS = 3600` — a one-hour Blob retention period;
-- `TTL_SECONDS = 7 * 24 * 3600` — a separate maximum lifetime for offline message packets in SQLite;
-- a periodic Blob cleanup function that, in the current source, compares file age with `TTL_SECONDS`, not `BLOB_TTL_SECONDS`.
-
-This discrepancy matters: **the source declares the one-hour Blob TTL, but its cleanup loop currently checks the seven-day message TTL.** Do not describe effective deletion of relay Blob files after exactly one hour as verified for this source revision until the cleanup condition and the deployed server are reconciled and tested. TTL or file removal is not proof of physical erasure from backups/storage media. No server correction is made as part of this documentation update.
+The one-hour TTL is configured and enforced by current source code, but this is not evidence that the exact deployed relay has been updated or that deletion is forensically irreversible. Verify the deployed revision and end-to-end expiry behavior. TTL or file removal is not proof of physical erasure from backups/storage media.
 
 ## Stage 3 — Local and server hardening: PLANNED
 

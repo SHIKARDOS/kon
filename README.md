@@ -9,7 +9,7 @@ SHALASH is the messenger integrated into SHIKARDOS AUDIO. KON (Key-Only Network)
 - Client-side cryptographic path: X25519 key agreement → HKDF-SHA256 → AES-256-GCM, with a fresh nonce for each message.
 - KON-ID is derived from the public key and is used for routing.
 - The relay does not receive the message plaintext or private keys, but it can observe network addresses, route identifiers, timing, and packet sizes.
-- Offline message packets may be buffered in SQLite until ACK or up to 7 days. The Blob media source constant is one hour, but the current cleanup function appears to compare Blob age with the 7-day message TTL instead. Effective one-hour Blob expiry is therefore not confirmed until corrected and tested against the deployed relay. These TTLs are for different data types.
+- Offline message packets may be buffered in SQLite until ACK or up to 7 days. Blob media uses a separate one-hour source TTL, enforced by Blob expiry helpers and periodic cleanup; verify the deployed relay revision. These TTLs are for different data types.
 - A TTL is not proof of physical erasure from backups or other storage layers.
 
 See [`server/README.md`](server/README.md), [`SECURITY.md`](SECURITY.md), and [`PUBLIC_SECURITY.md`](PUBLIC_SECURITY.md) for implementation-specific details and caveats.
@@ -17,7 +17,7 @@ See [`server/README.md`](server/README.md), [`SECURITY.md`](SECURITY.md), and [`
 ## KOVCHEG progress
 
 1. **Stage 1 — Calls and cold start: COMPLETE.** Live calls and incoming-call behavior, native call cancellation, and ringtone timeout passed the stated HONOR ↔ HUAWEI acceptance tests on 2026-12-05.
-2. **Stage 2 — Hybrid photo/media delivery: IN PROGRESS.** Encrypted P2P via WebRTC DataChannel with progress; Blob relay fallback goal with offset/resume. The source declares one-hour Blob TTL, but its cleanup currently uses the seven-day packet TTL; effective one-hour expiry is not verified. `pending → sent` only after delivery confirmation.
+2. **Stage 2 — Hybrid photo/media delivery: IN PROGRESS.** Encrypted P2P via WebRTC DataChannel with progress; Blob relay fallback with one-hour source TTL and offset/resume. Verify exact deployed behavior. `pending → sent` only after delivery confirmation.
 3. **Stage 3 — Local and server hardening:** planned.
 4. **Stage 4 — Post-quantum Double Ratchet:** planned, including evaluation of X25519 + ML-KEM-768 and Sealed Sender.
 5. **Stage 5 — Native isolation and further research:** planned.
