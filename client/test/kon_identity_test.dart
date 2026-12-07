@@ -1,8 +1,8 @@
 import 'dart:typed_data';
 
 import 'package:test/test.dart';
-import 'package:kon_protocol/kon_contact.dart';
-import 'package:kon_protocol/kon_identity.dart';
+import 'package:kon_protocol/domain/kon_contact.dart';
+import 'package:kon_protocol/domain/kon_identity.dart';
 
 /// Страж личности KON: пара ключей, KON-ID, ссылка-приглашение и контакт
 /// выводятся и восстанавливаются один в один.

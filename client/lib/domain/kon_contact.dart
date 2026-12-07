@@ -17,7 +17,19 @@ class KonContact {
     this.avatarPath = '',
     this.pinned = false,
     this.papka = '',
+    this.proto = 1,
+    this.pqPublicKey,
   });
+
+  /// Постквантовый публичный ключ ML-KEM-768 (1184 байта). Нет — собеседник
+  /// на старой сборке, шлём ему только классическую часть.
+  final Uint8List? pqPublicKey;
+
+  bool get estPq => pqPublicKey != null && pqPublicKey!.isNotEmpty;
+
+  /// Версия протокола собеседника: 1 — старые сборки (обычные пакеты),
+  /// 2 и выше — пакеты выровнены по размеру. Узнаём из его ссылки.
+  final int proto;
 
   /// KON-ID собеседника (маршрут на сервере).
   final String konId;
@@ -47,12 +59,24 @@ class KonContact {
     return konId;
   }
 
+  /// Имя для экрана: если человек не назван, длинный KON-ID не показываем —
+  /// пишем «Контакт ABCD» (хвост ключа), чтобы в списке всегда было видно,
+  /// кто это (слово Юрия 01.12.2026: «там нужно имя или ник»).
+  String get imyaDlyaPokaza {
+    final i = imya;
+    if (i != konId) return i;
+    final hvost = konId.length > 4 ? konId.substring(konId.length - 4) : konId;
+    return 'Контакт ${hvost.toUpperCase()}';
+  }
+
   KonContact copyWith({
     String? nickname,
     String? profileName,
     String? avatarPath,
     bool? pinned,
     String? papka,
+    int? proto,
+    Uint8List? pqPublicKey,
   }) =>
       KonContact(
         konId: konId,
@@ -62,6 +86,8 @@ class KonContact {
         avatarPath: avatarPath ?? this.avatarPath,
         pinned: pinned ?? this.pinned,
         papka: papka ?? this.papka,
+        proto: proto ?? this.proto,
+        pqPublicKey: pqPublicKey ?? this.pqPublicKey,
       );
 
   factory KonContact.fromPublicKey(
@@ -69,6 +95,8 @@ class KonContact {
     String nickname = '',
     String profileName = '',
     String avatarPath = '',
+    int proto = 1,
+    Uint8List? pqPublicKey,
   }) =>
       KonContact(
         konId: KonIdentity.konIdFromPublicKey(publicKey),
@@ -76,6 +104,8 @@ class KonContact {
         nickname: nickname,
         profileName: profileName,
         avatarPath: avatarPath,
+        proto: proto,
+        pqPublicKey: pqPublicKey,
       );
 
   /// Из ссылки-приглашения (имя из ссылки встаёт в профиль). Битый ввод — `null`.
@@ -86,6 +116,8 @@ class KonContact {
       key,
       nickname: nickname,
       profileName: KonIdentity.nameFromLink(link) ?? '',
+      proto: KonIdentity.protoFromLink(link),
+      pqPublicKey: KonIdentity.pqFromLink(link),
     );
   }
 

@@ -1,8 +1,8 @@
 import 'dart:convert';
 
 import 'package:test/test.dart';
-import 'package:kon_protocol/kon_protocol.dart';
-import 'package:kon_protocol/kon_message.dart';
+import 'package:kon_protocol/data/kon_protocol.dart';
+import 'package:kon_protocol/domain/kon_message.dart';
 
 /// Страж протокола KON: три JSON-типа (send / ack / packet) и свежие id пакетов.
 void main() {

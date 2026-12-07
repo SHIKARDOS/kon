@@ -1,3 +1,6 @@
 fastapi
 uvicorn[standard]
 websockets
+# Google-пуш (FCM v1): подпись ключа службы и запрос к fcm.googleapis.com
+google-auth
+requests

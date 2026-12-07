@@ -1,7 +1,7 @@
 import 'package:test/test.dart';
-import 'package:kon_protocol/kon_contact.dart';
-import 'package:kon_protocol/kon_crypto.dart';
-import 'package:kon_protocol/kon_identity.dart';
+import 'package:kon_protocol/domain/kon_contact.dart';
+import 'package:kon_protocol/domain/kon_crypto.dart';
+import 'package:kon_protocol/domain/kon_identity.dart';
 
 /// Страж крипто-ядра KON: X25519 даёт один общий ключ у обоих, AES-256-GCM
 /// шифрует и расшифровывает только своим ключом.

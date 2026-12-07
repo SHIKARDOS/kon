@@ -1,0 +1,14 @@
+# Анализ пакета kon_protocol.
+#
+# Пакет — чистая Dart-библиотека протокола (domain/ + data/kon_protocol.dart).
+# Файлы транспортного слоя приложения (WebRTC, WebSocket-обёртки Flutter,
+# звонки) лежат в lib/data/ и приведены здесь как есть, для сверки с
+# приложением: они требуют Flutter и flutter_webrtc, поэтому исключены из
+# анализа чистого Dart-пакета. Их поведение проверяется в сборке плеера.
+analyzer:
+  exclude:
+    - lib/data/kon_blob.dart
+    - lib/data/kon_p2p.dart
+    - lib/data/kon_socket_client.dart
+    - lib/data/kon_link.dart
+    - lib/data/kon_call_manager.dart

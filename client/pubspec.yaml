@@ -7,5 +7,7 @@ environment:
 dependencies:
   crypto: ^3.0.7
   cryptography: ^2.9.0
+  # постквантовый обмен ключами (ML-KEM/Kyber) в kon_identity и kon_ratchet
+  pqcrypto: ^0.4.5
 dev_dependencies:
   test: ^1.25.0

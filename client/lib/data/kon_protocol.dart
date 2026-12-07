@@ -28,11 +28,20 @@ class KonProtocol {
   static const typePacket = 'packet';
 
   /// Отправить зашифрованный пакет собеседнику.
+  ///
+  /// [zvonok] — открытая метка «это вызов»: содержимое остаётся зашифрованным,
+  /// но релею видно, что будить получателя надо звонком, а не сообщением
+  /// (иначе закрытый телефон молчит, Юрий 01.12.2026).
+  /// [otmena] — открытая метка «вызов окончен/отменён»: релею видно, что
+  /// закрытому получателю надо послать push ОТМЕНЫ (а не нового звонка),
+  /// чтобы нативный рингтон гасился без пробуждения Flutter (Юрий, 04.12.2026).
   static Map<String, Object?> send({
     required String msgId,
     required String to,
     required String payload,
     bool ephemeral = false,
+    bool zvonok = false,
+    bool otmena = false,
     String? pk,
   }) =>
       {
@@ -41,6 +50,8 @@ class KonProtocol {
         'to': to,
         'payload': payload,
         'ephemeral': ephemeral,
+        if (zvonok) 'zvonok': true,
+        if (otmena) 'otmena': true,
         if (pk != null && pk.isNotEmpty) 'pk': pk,
       };
 

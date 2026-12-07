@@ -58,6 +58,9 @@ MAX_PAYLOAD = 1024 * 1024        # 1 МБ на пакет: кусок вложе
 BLOB_DIR = "/opt/kon/blobs"
 MAX_BLOB = 2 * 1024 * 1024 * 1024   # 2 ГБ на файл
 BLOB_CHUNK = 512 * 1024
+# Как часто (в байтах принятого) слать blob_ack во время загрузки: клиент рисует
+# прогресс по подтверждённому сервером смещению, а не по своему буферу сокета.
+BLOB_ACK_STEP = 1024 * 1024
 import os as _os
 _os.makedirs(BLOB_DIR, exist_ok=True)
 
@@ -71,12 +74,104 @@ def _blob_path(bid: str) -> str:
     return _os.path.join(BLOB_DIR, bid)
 
 
+def _blob_meta_path(bid: str) -> str:
+    return _blob_path(bid) + ".meta"
+
+
+def _capability_hash(capability: object) -> str | None:
+    if not isinstance(capability, str) or not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", capability):
+        return None
+    return hashlib.sha256(capability.encode("ascii")).hexdigest()
+
+
+def _blob_owner(bid: str):
+    with _db_lock:
+        return _db.execute(
+            "SELECT sender_id, recipient_id, size, created_at, capability_hash "
+            "FROM blob_ownership WHERE blob_id = ?", (bid,)
+        ).fetchone()
+
+
+def _blob_authorized(bid: str, actor: str, recipient: object, capability: object, *, role: str) -> bool:
+    expected = _blob_owner(bid)
+    cap_hash = _capability_hash(capability)
+    if expected is None or cap_hash is None:
+        return False
+    sender_id, recipient_id, size, created_at, stored_hash = expected
+    if int(time.time()) - int(created_at) >= BLOB_TTL_SECONDS:
+        return False
+    if not isinstance(recipient, str) or recipient != recipient_id or not hmac.compare_digest(cap_hash, stored_hash):
+        return False
+    if role == "sender":
+        return actor == sender_id
+    return role == "recipient" and actor == recipient_id
+
+
+def _blob_create_owner(bid: str, sender: str, recipient: str, size: int, capability: object) -> bool:
+    cap_hash = _capability_hash(capability)
+    if cap_hash is None or not sender or not recipient or sender == recipient:
+        return False
+    now = int(time.time())
+    with _db_lock:
+        row = _db.execute(
+            "SELECT sender_id, recipient_id, size, created_at, capability_hash "
+            "FROM blob_ownership WHERE blob_id = ?", (bid,)
+        ).fetchone()
+        if row is not None:
+            # offset=0 is a new upload reservation; existing tuples can only
+            # resume through blob_put(offset>0), never truncate/restart.
+            return False
+        try:
+            _db.execute(
+                "INSERT INTO blob_ownership (blob_id, sender_id, recipient_id, size, created_at, capability_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?)", (bid, sender, recipient, size, now, cap_hash)
+            )
+            _db.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+def _blob_claim_expired(bid: str, sender: str, recipient: str, capability: object) -> bool:
+    """Drop only this uploader's empty stale reservation with matching secret."""
+    cap_hash = _capability_hash(capability)
+    if cap_hash is None:
+        return False
+    with _db_lock:
+        row = _db.execute(
+            "SELECT sender_id, recipient_id, capability_hash, created_at "
+            "FROM blob_ownership WHERE blob_id = ?", (bid,)
+        ).fetchone()
+        if (row is None or row[0] != sender or row[1] != recipient
+                or not hmac.compare_digest(row[2], cap_hash)
+                or int(time.time()) - int(row[3]) < 30):
+            return False
+        path = _blob_path(bid)
+        try:
+            if _os.path.getsize(path) > 0:
+                return False
+        except OSError:
+            pass
+        _db.execute("DELETE FROM blob_ownership WHERE blob_id = ? AND sender_id = ?", (bid, sender))
+        _db.commit()
+        return True
+
+
 def _blob_expire_if_needed(bid: str, now: float | None = None) -> bool:
     """Return true if present blob is within its hard one-hour lifetime."""
     path = _blob_path(bid)
     try:
-        if (time.time() if now is None else now) - _os.stat(path).st_mtime >= BLOB_TTL_SECONDS:
-            _os.remove(path)
+        owner = _blob_owner(bid)
+        created_at = float(owner[3]) if owner is not None else _os.stat(path).st_mtime
+        if (time.time() if now is None else now) - created_at >= BLOB_TTL_SECONDS:
+            for stale_path in (path, _blob_meta_path(bid)):
+                try:
+                    _os.remove(stale_path)
+                except OSError:
+                    pass
+            with _db_lock:
+                _db.execute("DELETE FROM blob_ownership WHERE blob_id = ?", (bid,))
+                _db.commit()
             return False
         return True
     except OSError:
@@ -228,6 +323,18 @@ def _init() -> None:
             )
             """
         )
+        _db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS blob_ownership (
+                blob_id TEXT PRIMARY KEY,
+                sender_id TEXT NOT NULL,
+                recipient_id TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                capability_hash TEXT NOT NULL
+            )
+            """
+        )
         _db.commit()
 
 
@@ -235,13 +342,34 @@ def _blob_chistka() -> None:
     """Стереть блобы старше TTL — раз в час. Не блокирует цикл."""
     now = time.time()
     try:
-        for imya in _os.listdir(BLOB_DIR):
-            p = _os.path.join(BLOB_DIR, imya)
-            try:
-                if now - _os.stat(p).st_mtime > BLOB_TTL_SECONDS:
-                    _os.remove(p)
-            except OSError:
-                pass
+        with _db_lock:
+            rows = _db.execute("SELECT blob_id, created_at FROM blob_ownership").fetchall()
+        for bid, created_at in rows:
+            if now - float(created_at) >= BLOB_TTL_SECONDS:
+                for path in (_blob_path(bid), _blob_meta_path(bid)):
+                    try:
+                        _os.remove(path)
+                    except OSError:
+                        pass
+                with _db_lock:
+                    _db.execute("DELETE FROM blob_ownership WHERE blob_id = ?", (bid,))
+                    _db.commit()
+        # Unowned legacy files are never authorized; remove after original mtime TTL.
+        owned = {row[0] for row in rows}
+        for name in _os.listdir(BLOB_DIR):
+            if name.endswith('.meta'):
+                continue
+            if name not in owned:
+                path = _os.path.join(BLOB_DIR, name)
+                try:
+                    if now - _os.stat(path).st_mtime >= BLOB_TTL_SECONDS:
+                        _os.remove(path)
+                        try:
+                            _os.remove(path + '.meta')
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -256,8 +384,14 @@ def _save(msg_id: str, recipient: str, sender: str, payload: str, pk: str | None
         print(f"[limit] очередь {recipient} переполнена — пакет не сохранён", flush=True)
         return False
     with _db_lock:
+        row = _db.execute(
+            "SELECT recipient_id, sender_id, payload FROM queue WHERE msg_id = ?",
+            (msg_id,),
+        ).fetchone()
+        if row:
+            return row == (recipient, sender, payload)
         _db.execute(
-            "INSERT OR IGNORE INTO queue "
+            "INSERT INTO queue "
             "(msg_id, recipient_id, sender_id, payload, created_at, pk) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (msg_id, recipient, sender, payload, int(time.time()), pk),
@@ -270,6 +404,17 @@ def _delete(msg_id: str) -> None:
     with _db_lock:
         _db.execute("DELETE FROM queue WHERE msg_id = ?", (msg_id,))
         _db.commit()
+
+
+def _delete_for_recipient(msg_id: str, recipient: str) -> bool:
+    """Delete queued message only when ACK comes from its intended recipient."""
+    with _db_lock:
+        cur = _db.execute(
+            "DELETE FROM queue WHERE msg_id = ? AND recipient_id = ?",
+            (msg_id, recipient),
+        )
+        _db.commit()
+        return cur.rowcount > 0
 
 
 def _pending(recipient: str) -> list:
@@ -467,7 +612,57 @@ def _budi_zvonkom(to: str, ot: str) -> None:
 async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
     """Блоб-канал: бинарные кадры, мимо SQLite. Один человек — один поток."""
     await ws.accept()
+    # Each blob socket must prove the same key ownership as the message socket.
+    # Authenticate before receiving any blob operation or binary frame.
+    try:
+        priv = X25519PrivateKey.generate()
+        pub = priv.public_key().public_bytes(_ser.Encoding.Raw, _ser.PublicFormat.Raw)
+        await ws.send_text(json.dumps({
+            "type": "auth_need",
+            "srv": base64.b64encode(pub).decode("ascii"),
+        }))
+        raw = await asyncio.wait_for(ws.receive_text(), timeout=AUTH_TIMEOUT)
+        auth = json.loads(raw)
+        if not isinstance(auth, dict) or auth.get("type") != "auth":
+            raise ValueError("первый пакет не auth")
+        pk = base64.b64decode(auth.get("pk", ""), validate=True)
+        if not _auth_proof(pk, priv, kon_id, auth.get("proof", "")):
+            await ws.send_text(json.dumps({"type": "auth_fail"}))
+            await ws.close(code=1008)
+            return
+    except Exception:
+        try:
+            await ws.close(code=1008)
+        except Exception:
+            pass
+        return
+    token = secrets.token_hex(16)
+    _tokens[token] = (kon_id, time.time() + TOKEN_TTL)
+    for expired in [t for t, (_, exp) in _tokens.items() if exp < time.time()]:
+        _tokens.pop(expired, None)
+    await ws.send_text(json.dumps({"type": "auth_ok", "token": token}))
+
+    # A fresh auth proves the socket principal but never upgrades legacy blob IDs
+    # that lack explicit pair/capability metadata. Old objects remain inaccessible.
+    with _db_lock:
+        legacy_rows = _db.execute(
+            "SELECT blob_id FROM blob_ownership WHERE capability_hash = ''"
+        ).fetchall()
+    for (legacy_bid,) in legacy_rows:
+        try:
+            _os.remove(_blob_path(legacy_bid))
+        except OSError:
+            pass
+        try:
+            _os.remove(_blob_meta_path(legacy_bid))
+        except OSError:
+            pass
+        with _db_lock:
+            _db.execute("DELETE FROM blob_ownership WHERE blob_id = ?", (legacy_bid,))
+            _db.commit()
+
     upload = None  # {"id": bid, "f": fileobj, "size": int, "got": int}
+    downloads: dict[str, int] = {}
     try:
         while True:
             m = await ws.receive()
@@ -477,21 +672,29 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
                 if upload is not None:
                     data = m["bytes"]
                     if upload["got"] + len(data) > upload["size"]:
-                        await ws.send_text(json.dumps({"type": "blob_err", "why": "too_large"}))
                         upload["f"].close()
+                        _blob_claim_expired(upload["id"], kon_id, upload["recipient"], upload["cap"])
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "too_large"}))
                         upload = None
                         continue
                     upload["f"].seek(upload["got"])
                     upload["f"].write(data)
                     upload["f"].flush()
-                    _os.fsync(upload["f"].fileno())
+                    # Без fsync на каждый кусок: блоб — временный (TTL 1 час),
+                    # fsync на 512 КБ душил релей и вызывал ANR на клиенте.
                     upload["got"] += len(data)
                     _os.utime(_blob_path(upload["id"]), (upload["created_at"], upload["created_at"]))
+                    # ЧЕСТНЫЙ ПРОГРЕСС: периодически подтверждаем серверное
+                    # смещение, чтобы клиент не рисовал 100% по своему буферу.
                     if upload["got"] == upload["size"]:
+                        await ws.send_text(json.dumps({"type": "blob_ack", "blob_id": upload["id"], "size": upload["size"], "got": upload["got"]}))
                         upload["f"].close()
                         await ws.send_text(json.dumps({"type": "blob_ok", "blob_id": upload["id"], "size": upload["size"]}))
                         print(f"[blob] {kon_id}: принят {upload['id']} {upload['size']} Б", flush=True)
                         upload = None
+                    elif upload["got"] - upload.get("acked", 0) >= BLOB_ACK_STEP:
+                        upload["acked"] = upload["got"]
+                        await ws.send_text(json.dumps({"type": "blob_ack", "blob_id": upload["id"], "size": upload["size"], "got": upload["got"]}))
                 continue
             text = m.get("text")
             if text is None:
@@ -512,7 +715,69 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
                 if not _ok_blob(bid) or size <= 0 or size > MAX_BLOB or offset < 0 or offset > size:
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
                     continue
+                recipient = d.get("recipient")
+                if offset == 0 and _blob_owner(bid) is None and (
+                    _os.path.exists(_blob_path(bid)) or _os.path.exists(_blob_meta_path(bid))
+                ):
+                    # Legacy/orphan objects have no trusted sender/recipient tuple.
+                    # Never retroactively bind them based on a claimant knowing the ID.
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "legacy_unowned"}))
+                    continue
+                owner_before = _blob_owner(bid)
+                if offset == 0:
+                    if owner_before is not None and not _os.path.exists(_blob_path(bid)):
+                        _blob_claim_expired(bid, kon_id, recipient, d.get("cap"))
+                        owner_before = _blob_owner(bid)
+                    if owner_before is not None or _os.path.exists(_blob_path(bid)) or _os.path.exists(_blob_meta_path(bid)):
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "offset"}))
+                        continue
+                    if not _blob_create_owner(bid, kon_id, recipient, size, d.get("cap")):
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "ownership"}))
+                        continue
+                elif not _blob_authorized(bid, kon_id, recipient, d.get("cap"), role="sender"):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "forbidden"}))
+                    continue
+                owner = _blob_owner(bid)
+                if owner is None or owner[2] != size:
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "size_mismatch"}))
+                    continue
                 actual = _blob_size(bid)
+                meta_path = _blob_meta_path(bid)
+                if offset == 0 and actual == size and _os.path.exists(_blob_path(bid)):
+                    try:
+                        expected_size = int(open(meta_path, encoding="ascii").read())
+                    except (OSError, ValueError):
+                        expected_size = -1
+                    if expected_size != size:
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "size_mismatch"}))
+                    else:
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "offset", "size": actual}))
+                    continue
+                if offset == 0:
+                    # An existing ID is immutable for this upload attempt: do not
+                    # silently replace a completed/partial blob with different context.
+                    if _os.path.exists(_blob_path(bid)):
+                        try:
+                            expected_size = int(open(meta_path, encoding="ascii").read())
+                        except (OSError, ValueError):
+                            expected_size = -1
+                        if expected_size != size:
+                            await ws.send_text(json.dumps({"type": "blob_err", "why": "size_mismatch"}))
+                            continue
+                        if actual > 0:
+                            await ws.send_text(json.dumps({"type": "blob_err", "why": "offset", "size": actual}))
+                            continue
+                    actual = 0
+                    with open(meta_path, "w", encoding="ascii") as meta:
+                        meta.write(str(size))
+                else:
+                    try:
+                        expected_size = int(open(meta_path, encoding="ascii").read())
+                    except (OSError, ValueError):
+                        expected_size = -1
+                    if expected_size != size:
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "size_mismatch"}))
+                        continue
                 if offset != actual:
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "offset", "size": actual}))
                     continue
@@ -524,12 +789,28 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
                 f = open(_os.path.join(BLOB_DIR, bid), "r+b" if offset else "wb")
                 f.seek(offset)
                 created_at = _os.stat(_blob_path(bid)).st_mtime if offset else time.time()
-                upload = {"id": bid, "f": f, "size": size, "got": offset, "created_at": created_at}
+                upload = {
+                    "id": bid,
+                    "f": f,
+                    "size": size,
+                    "got": offset,
+                    "acked": offset,
+                    "created_at": created_at,
+                    "recipient": recipient,
+                    "cap": d.get("cap"),
+                }
+                if offset == size:
+                    f.close()
+                    await ws.send_text(json.dumps({"type": "blob_ok", "blob_id": bid, "size": size}))
+                    upload = None
 
             elif t == "blob_stat":
                 bid = d.get("blob_id", "")
                 if not _ok_blob(bid):
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
+                    continue
+                if not _blob_authorized(bid, kon_id, d.get("recipient"), d.get("cap"), role="sender"):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "forbidden"}))
                     continue
                 razmer = _blob_size(bid)
                 await ws.send_text(json.dumps({"type": "blob_stat", "blob_id": bid, "size": razmer}))
@@ -538,6 +819,9 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
                 bid = d.get("blob_id", "")
                 if not _ok_blob(bid):
                     await ws.send_text(json.dumps({"type": "blob_err", "why": "bad"}))
+                    continue
+                if not _blob_authorized(bid, kon_id, d.get("recipient"), d.get("cap"), role="recipient"):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "forbidden"}))
                     continue
                 path = _blob_path(bid)
                 if not _blob_expire_if_needed(bid):
@@ -561,6 +845,10 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
                     continue
                 await ws.send_bytes(chunk)
                 next_offset = offset + len(chunk)
+                if offset == 0:
+                    downloads[bid] = 0
+                if downloads.get(bid) == offset:
+                    downloads[bid] = next_offset
                 await ws.send_text(json.dumps({
                     "type": "blob_end", "blob_id": bid,
                     "size": size, "offset": next_offset,
@@ -569,13 +857,33 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
 
             elif t == "blob_done":
                 bid = d.get("blob_id", "")
+                if not _blob_authorized(bid, kon_id, d.get("recipient"), d.get("cap"), role="recipient"):
+                    await ws.send_text(json.dumps({"type": "blob_err", "why": "forbidden"}))
+                    continue
                 if _ok_blob(bid):
-                    # Client confirms it assembled all ranges; otherwise the TTL
-                    # remains the fallback if the connection dies mid-transfer.
+                    final_size = _blob_size(bid)
                     try:
-                        _os.remove(_blob_path(bid))
-                    except OSError:
-                        pass
+                        declared_size = int(d.get("size", 0) or 0)
+                        meta_size = int(open(_blob_meta_path(bid), encoding="ascii").read())
+                    except (OSError, TypeError, ValueError):
+                        declared_size = meta_size = -1
+                    # Client's explicit completion is on a new socket, so per-socket
+                    # range history cannot be used here. Require the exact bound size
+                    # and a complete on-disk object; acknowledge only after deletion.
+                    if (final_size > 0 and declared_size == final_size == meta_size
+                            and _os.path.getsize(_blob_path(bid)) == final_size):
+                        try:
+                            _os.remove(_blob_path(bid))
+                            _os.remove(_blob_meta_path(bid))
+                            with _db_lock:
+                                _db.execute("DELETE FROM blob_ownership WHERE blob_id = ?", (bid,))
+                                _db.commit()
+                        except OSError:
+                            await ws.send_text(json.dumps({"type": "blob_err", "why": "delete_failed"}))
+                        else:
+                            await ws.send_text(json.dumps({"type": "blob_done_ack", "blob_id": bid}))
+                    else:
+                        await ws.send_text(json.dumps({"type": "blob_err", "why": "incomplete"}))
 
     except WebSocketDisconnect:
         pass
@@ -586,6 +894,7 @@ async def blob_endpoint(ws: WebSocket, kon_id: str) -> None:
                 upload["f"].close()
             except OSError:
                 pass
+            _blob_claim_expired(upload["id"], kon_id, upload["recipient"], upload["cap"])
 
 
 @app.get("/health")
@@ -762,8 +1071,15 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
                         "Новое сообщение",
                         {"type": "message"},
                     ))
+                # Transport ACK means the relay has either handed the packet to
+                # the connected peer or durably stored it. An ephemeral send with
+                # no live recipient is intentionally best-effort and gets no ACK.
                 if accepted and msg_id:
-                    await ws.send_text(json.dumps({"type": "send_ack", "msg_id": msg_id}))
+                    await ws.send_text(json.dumps({
+                        "type": "send_ack",
+                        "msg_id": msg_id,
+                        "to": to,
+                    }))
 
             elif typ == "ping":
                 # Стук сердца: приложение проверяет, жив ли канал на самом деле.
@@ -784,7 +1100,7 @@ async def ws_endpoint(ws: WebSocket, kon_id: str) -> None:
             elif typ == "ack":
                 msg_id = data.get("msg_id")
                 if isinstance(msg_id, str):
-                    _delete(msg_id)
+                    _delete_for_recipient(msg_id, kon_id)
 
     except WebSocketDisconnect:
         pass
