@@ -7,9 +7,9 @@
 | Stage | Focus | Status |
 |---|---|---|
 | 1 | Calls and cold start | **Complete — live acceptance passed 2026-12-05** |
-| 2 | Hybrid photo/media delivery: encrypted P2P + relay Blob | **In progress** |
+| 2 | Hybrid photo/media delivery: encrypted P2P + relay Blob | **In progress — implemented in 1.2.9+27, live acceptance pending** |
 | 3 | Local and server hardening | Planned |
-| 4 | Post-quantum Double Ratchet | Planned |
+| 4 | Post-quantum Double Ratchet | **Partially implemented** (ML-KEM-768 hybrid; full DH-step + Sealed Sender remain) |
 | 5 | Native isolation and further research | Planned |
 
 The acceptance bench named by the project is HONOR X80 Pro Max + HUAWEI MatePad T. Stage 1 was closed after successful live testing between HONOR and HUAWEI.
@@ -45,13 +45,15 @@ The one-hour TTL is configured and enforced by current source code, but this is 
 - Harden relay authorization (`auth_need → proof → auth_ok`) and bind ACK handling strictly to the intended recipient/message.
 - Crypto-shredding: master key in Android Keystore/StrongBox and emergency wipe behavior.
 
-## Stage 4 — Post-quantum Double Ratchet: PLANNED
+## Stage 4 — Post-quantum Double Ratchet: PARTIALLY IMPLEMENTED
 
-- Double Ratchet, aiming for Forward Secrecy and Post-Compromise Security.
-- Hybrid X25519 + ML-KEM-768 key establishment.
-- Sealed Sender to reduce exposure of sender KON-ID to the relay.
+- Symmetric ratchet with a per-session ephemeral key — **implemented** (packet version 3, `client/lib/domain/kon_ratchet.dart`).
+- Hybrid X25519 + ML-KEM-768 key establishment — **implemented** (packet version 4), enabled only by mutual agreement.
+- Full Double Ratchet (a DH step on every reply) and Sealed Sender — **not implemented**.
 
-These are future goals, not current guarantees. Post-quantum protection is not claimed for current traffic.
+The ML-KEM-768 hybrid is available in the 1.2.9+27 client, but it is opt-in: a session becomes hybrid
+only when both peers announce support. Post-quantum protection is therefore not guaranteed for every
+conversation.
 
 ## Stage 5 — Native isolation and further research: PLANNED
 
@@ -84,4 +86,4 @@ Research proposals are not described as shipped or validated product capabilitie
 - Public security overview: [`PUBLIC_SECURITY.md`](PUBLIC_SECURITY.md)
 - Security policy: [`SECURITY.md`](SECURITY.md)
 
-**Edition 5.0 · status snapshot: 2026-12-05.** Update this roadmap with implementation and test evidence when a stage changes state.
+**Edition 5.0 · status snapshot: 2026-12-05, code-sync 2026-12-07.** Update this roadmap with implementation and test evidence when a stage changes state.

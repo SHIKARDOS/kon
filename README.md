@@ -38,7 +38,7 @@ read exactly what is encrypted on the device, what leaves for the server, and wh
 | [`server/ws_test.py`](server/ws_test.py) | Smoke test of a running relay from the outside |
 | `client/lib/domain/` | Protocol core: `kon_identity`, `kon_contact`, `kon_crypto`, `kon_envelope`, `kon_message`, **`kon_ratchet`** |
 | `client/lib/data/` | Transport: `kon_protocol` (frames), **`kon_blob`** (hybrid delivery over `/blob`), **`kon_p2p`** (WebRTC DataChannel), **`kon_socket_client`** (socket, auth, acks), **`kon_link`** (invite links), **`kon_call_manager`** (calls, "hide my address" mode) |
-| [`native/KonNativeCrypto.kt`](native/KonNativeCrypto.kt) | Android native crypto: **KF2** streaming container, AES-256-GCM per chunk, SHA-256 of the file |
+| [`native/KonNativeCrypto.kt`](native/KonNativeCrypto.kt) | Android native crypto: streaming **KF2/KF1** containers (local files) and chunked AES-256-GCM for blobs |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | The wire protocol: authorization, sockets, packet, envelope, files, KF2, calls |
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model and the answers to "who can read what" |
 | [`docs/PUBLIC_SECURITY.md`](docs/PUBLIC_SECURITY.md) | What is stored, where and for how long |
@@ -58,10 +58,11 @@ read exactly what is encrypted on the device, what leaves for the server, and wh
 **X25519** → **HKDF-SHA256** → **AES-256-GCM**, a fresh nonce for every message.
 KON-ID is the first 32 hex characters of `SHA-256(public key)`: it exists for routing and reveals nothing else.
 
-Since 1.2.9 there is a **Double Ratchet**: a new key for every message, a leaked key does not open past
-conversation. Hybrid sessions (packet version 4) add an **ML-KEM-768** exchange on top of X25519 — what is
-recorded today should not be readable by a future quantum computer. The hybrid is enabled only when both
-sides agree; older builds keep working with the classical ratchet.
+Since 1.2.9 there is **forward secrecy** (a symmetric ratchet plus a one-time ephemeral key per session): a new
+key for every message, a leaked key does not open past conversation. This is **not the full Double Ratchet** —
+the per-reply DH ratchet step is absent from the code (stated honestly). Hybrid sessions (packet version 4) add
+an **ML-KEM-768** exchange on top of X25519 — what is recorded today should not be readable by a future quantum
+computer. The hybrid is enabled only when both sides agree; older builds keep working with the classical ratchet.
 
 Offline packets wait in the SQLite buffer until delivered or until 7 days pass. We do not call that
 "physically irreversible deletion" without a separate audit of SQLite and backups — an honest wording matters
@@ -74,7 +75,7 @@ more than a comfortable promise.
 scp -r server/ root@your-server:/root/kon
 bash /root/kon/deploy.sh
 curl -fsS https://your-server/health
-curl -fsS https://your-server/turn   # 401 without a token — that is expected
+curl -fsS https://your-server/turn   # 403 without a token — that is expected
 ```
 
 Change the domain in `Caddyfile` and `kon-relay.service` first. Caddy issues the certificate itself.
@@ -97,15 +98,16 @@ One route is not enough: on a mobile network the direct channel comes and goes.
 
 1. **Direct (P2P).** A WebRTC DataChannel between the two devices, chunks of **64 KB**, SHA-256 computed as a
    stream on both sides, a final control frame with the hash — a corrupted file is rejected. The relay only
-   carries tiny `p2p` signals (SDP/ICE). File size up to **1 TB**.
+   carries tiny `p2p` signals (SDP/ICE). File size up to **2 GB**.
 2. **Through the relay (`/blob`).** A second binary socket `wss://…/blob/{kon_id}`: chunks of **512 KB**, and
-   after every accepted portion the relay answers `blob_ack`, so the client never writes faster than the server
+   the relay answers `blob_ack` every **1 MB** accepted, so the client never writes faster than the server
    can persist. **Resume after a break**: `blob_put` carries an `offset`, the relay reports the accepted size
    with `blob_stat`, and the upload continues instead of restarting. Up to **2 GB**, the blob lives on the
    relay for **1 hour** and is deleted after delivery. Access is granted by a single-use `capability`
    (40–64 characters); only its SHA-256 is stored in the database.
-3. **The 10 MB threshold.** Anything larger starts with `file_offer` and waits for `file_ok`: nobody floods a
-   phone with gigabytes unasked. The receiver decides which route to use.
+3. **Route and confirmation.** Files of **5 MB** and larger (non-voice) try direct P2P first, falling back to
+   `/blob` after **15 seconds** if the peer does not answer. The "Accept / Decline" prompt appears only for a
+   P2P offer; files over `/blob` are accepted automatically.
 
 ## Verify the client encryption
 
@@ -118,7 +120,7 @@ dart analyze  # no issues
 
 20 checks in the package: key birth and KON-ID, invite link, encrypt/decrypt, a foreign key does not open a
 packet, corrupted ciphertext does not decrypt, a new nonce per message, the end-to-end path through a contact,
-the **Double Ratchet** (skipped packets, replay, a bad MAC does not burn the chain) and the `blob` envelope
+the **ratchet** (skipped packets, replay, a bad MAC does not burn the chain) and the `blob` envelope
 contract.
 
 Inside the app there are **61 checks** across 17 files: they use Flutter test bindings and live in the player
@@ -126,8 +128,8 @@ build.
 
 ## Limits that are part of the design
 
-- A file is up to **1 TB** directly (P2P) or up to **2 GB** through `/blob`; the relay never keeps a file longer than an hour.
-- Anything above **10 MB** starts with an explicit "Accept / Decline".
+- A file is up to **2 GB** (direct P2P or through `/blob`); the relay never keeps a file longer than an hour.
+- The "Accept / Decline" prompt appears only for direct P2P transfers (files of **5 MB** and larger); files over `/blob` are accepted without asking.
 - The connection is checked every 20 seconds (ping/pong); a silent socket reconnects instead of pretending to be alive.
 - Before exchanging packets a client passes **key-based authorization** (`auth_need` → `auth` → `auth_ok`):
   without the private key you cannot connect "as someone else's KON-ID".
@@ -143,7 +145,7 @@ the day the code appears.
 - **Hybrid sessions by default** — today ML-KEM-768 is enabled only by mutual agreement.
 - **Independent external crypto audit** of the protocol and the relay.
 
-The Double Ratchet and the post-quantum exchange (ML-KEM-768) **already work** — they live in
+The ratchet and the post-quantum exchange (ML-KEM-768) **already work** — they live in
 `client/lib/domain/kon_ratchet.dart` and in packet version 4, so they were removed from the roadmap.
 
 ## What is deliberately not in this repository

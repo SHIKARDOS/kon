@@ -4,8 +4,9 @@
 
 This document describes what actually travels between a KON client and the relay: connection authorization,
 WebSocket messages, the encrypted packet, the inner envelope, file delivery and the KF2 streaming container.
-It is checked against the code in [`client/lib`](../client/lib) and [`server/kon_relay.py`](../server/kon_relay.py) —
-if the code and this page ever disagree, the code wins and the page is a bug.
+It is checked against the code in [`client/lib`](../client/lib), [`native/KonNativeCrypto.kt`](../native/KonNativeCrypto.kt)
+and [`server/kon_relay.py`](../server/kon_relay.py) — if the code and this page ever disagree, the code wins
+and the page is a bug.
 
 Version: **2** (SHIKARDOS **1.2.9+27**, 7 December 2026).
 
@@ -15,10 +16,11 @@ Version: **2** (SHIKARDOS **1.2.9+27**, 7 December 2026).
 
 | What | How it is produced |
 |---|---|
-| Private key | 32 random bytes, kept on the device (secure storage) |
+| Private key | 32 random bytes, kept on the device (protected storage) |
 | Public key | X25519, 32 bytes |
 | KON-ID | first 32 hex characters of `SHA-256(public key)` |
 | Invite link | `kon://connect?key=<base64url key>&name=<url-encoded name>` |
+| Post-quantum key | ML-KEM-768; announced in the profile (`pq` field), used only in hybrid sessions (§8) |
 
 The relay routes by KON-ID. It knows neither a phone number, nor an email, nor a private key.
 
@@ -55,8 +57,9 @@ S → C   {"type":"auth_ok","token":"<5-minute token>"}
 | Parameter | Value |
 |---|---|
 | Domain tag | `kon-auth-v1` (cannot be reused in another context) |
-| Authorization timeout | 10 seconds, otherwise the connection is closed |
-| Token | `auth_ok.token`, lives **300 seconds**, required for `GET /turn` |
+| Authorization timeout | 10 seconds on the server (`AUTH_TIMEOUT`); the client waits at most 12 s |
+| Token | `auth_ok.token`, lives **300 seconds** (`TOKEN_TTL`) |
+| Token purpose | `GET /turn` only; it is passed as the `?token=` query parameter |
 | Meaning | you cannot connect "as someone else's KON-ID": without the private key the `proof` never matches |
 | What the server sees | that authorization succeeded; no private keys or passwords are ever transmitted |
 
@@ -68,7 +71,7 @@ S → C   {"type":"auth_ok","token":"<5-minute token>"}
 {"type":"ping"}
 ```
 
-- `ephemeral: true` — the packet must not enter the offline buffer (call signalling).
+- `ephemeral: true` — the packet must not enter the offline buffer (call signalling and P2P offers).
 - `pk` — the sender's public key. It lets a recipient who has never met the person verify
   `KON-ID == SHA-256(pk)[:32]`, decrypt the packet and create the contact. A public key is not a secret: it
   travels in the invite link anyway.
@@ -78,19 +81,21 @@ S → C   {"type":"auth_ok","token":"<5-minute token>"}
 
 ```json
 {"type":"packet","msg_id":"…","from":"<KON-ID>","payload":"…","pk":"…"}
+{"type":"send_ack","msg_id":"…"}
 {"type":"pong"}
 ```
 
-Buffered packets are delivered right after the socket opens, in arrival order.
+- `send_ack` — confirmation that a `send` was accepted (queued or delivered online).
+- Buffered packets are delivered right after the socket opens, in arrival order.
 
 ## 6. What the relay stores
 
 | Data | Lifetime |
 |---|---|
-| Undelivered packets (SQLite queue) | until `ack` or **7 days**, whichever comes first |
-| A single packet | at most **1 MB** of payload |
-| Queue per recipient | at most **64 MB** |
-| File blobs (see §10) | **1 hour**, then deleted; also deleted after delivery |
+| Undelivered packets (SQLite queue) | until `ack` or **7 days** (`TTL_SECONDS`), whichever comes first |
+| A single packet | at most **1 MB** of payload (`MAX_PAYLOAD`) |
+| Queue per recipient | at most **64 MB** (`QUEUE_LIMIT_BYTES`) |
+| File blobs (see §10) | **1 hour** (`BLOB_TTL_SECONDS`), then deleted; also deleted after delivery |
 | Blob metadata | owner (sender, recipient), size, `SHA-256(capability)`, timestamp |
 | Push tokens (per KON-ID) | until replaced or removed |
 | Sender, recipient, size, time | while the packet lives |
@@ -99,7 +104,7 @@ The relay holds no keys. It cannot read `payload` and keeps no history after del
 We do not call that "physically irreversible deletion" without a separate audit of SQLite and backups —
 see [`PUBLIC_SECURITY.md`](PUBLIC_SECURITY.md).
 
-## 7. The encrypted packet
+## 7. The encrypted packet (one message, version 1)
 
 `payload` is base64url (no `=`) of:
 
@@ -115,27 +120,36 @@ key    = HKDF-SHA256(shared, info = "SHIKARDOS KON v1", length 32)
 box    = AES-256-GCM(key, nonce, plaintext)
 ```
 
-The nonce is random per packet. An unknown version is rejected.
+The nonce is random per packet. An unknown version is rejected. **AAD is not used yet**
+(see `PUBLIC_SECURITY.md` — it is a stated open item).
 
-## 8. Double Ratchet (packet version 3 and 4)
+## 8. Forward secrecy: the ratchet (packet version 3 and 4)
 
-Since 1.2.9 a conversation is no longer one key for the whole pair but a ratchet: **a new key for every message**.
+Since 1.2.9 a conversation is no longer one key for the whole pair but a **symmetric ratchet plus a one-time
+ephemeral key per session**: a new key for every message, a leaked key opens neither the past nor the future.
 
 ```
-v3:  X25519 ratchet                   — classical session
-v4:  the same + ML-KEM-768            — hybrid (post-quantum) session
+v3:  X25519 ratchet (static + session ephemeral)         — classical session
+v4:  the same + ML-KEM-768                               — hybrid (post-quantum) session
 ```
+
+**Honest caveat (it is in the code too):** this is **not the full Double Ratchet**. There is no per-message DH
+ratchet step (no ephemeral-key rotation on every reply). It is one ephemeral pair per session with a one-way
+symmetric ratchet on top.
 
 | Rule | Value |
 |---|---|
+| Session key | `root = HKDF-SHA256( staticStatic ‖ ephStatic [‖ ML-KEM-768 ], info="KON v3 session", 64 B)` |
+| Two chains | `HKDF-SHA256(root, info="KON v3 A2B"/"KON v3 B2A", 32 B)`; "A" is the smaller KON-ID |
+| Message key (MK) | `HMAC-SHA256(chain_key, 0x01)` |
+| Next chain_key | `HMAC-SHA256(chain_key, 0x02)` |
 | First packet byte | version: `3` classical, `4` hybrid |
-| Second byte | `1` — first packet of a session (carries the ephemeral public key) |
-| Alignment block | 512 bytes (as in v2) |
+| Second byte | `1` — first packet of a session (then 32 bytes of ephemeral public key) |
+| KEM flag (v4 only) | `1` — then **1088 bytes** of ML-KEM-768 ciphertext (first packet only) |
+| Message number | 8 bytes (big-endian) — for skips and replays |
+| Alignment | plaintext padded to a **512-byte** boundary |
 | Skipped-key buffer | up to **100** indexes; a key is deleted once used |
-| Root / chain | `HKDF-SHA256` (64 bytes) |
-| Message key (MK) | `HMAC-SHA256(chain_key, 0x01)`; the next `chain_key` is a separate output of the step |
-| Hybrid | the first packet carries the session ephemeral key and **1088 bytes** of ML-KEM-768 ciphertext |
-| Compatibility | v4 is enabled only if the peer itself announced version 4; otherwise v3 |
+| Hybrid enabled | only if the peer announced `pq` in the profile and sent the quantum ciphertext; otherwise v3 |
 
 Why: a mobile network drops packets all the time. The skipped-key buffer lets a conversation continue instead
 of restarting. A bad MAC **does not burn** the receive chain — a valid packet after it still decrypts
@@ -148,13 +162,14 @@ Inside the cipher is a small JSON with a `k` field.
 | `k` | Fields | Meaning |
 |---|---|---|
 | `msg` | `text` | text message |
-| `profile` | `name`, `avatar` (base64) | name and avatar, encrypted |
-| `file_offer` | `fid`, `name`, `mime`, `size` | "accept the file?" for anything above 10 MB |
-| `file_ok` / `file_no` | `fid` | the recipient's answer |
-| `file_need` | `fid`, `i` (list of indexes) | "these chunks are missing" — resume |
-| `file` | `fid`, `name`, `mime`, `size`, `total`, `index`, `data` | one chunk of a file (64 KB of plaintext) |
-| `blob` | `bid`, `key`, `name`, `mime`, `size`, `sha`, `cap` | reference to a relay blob + single-use `capability` |
+| `profile` | `name`, `avatar` (base64), `v` (protocol version), `pq` (post-quantum public key) | name, avatar and capabilities, encrypted |
+| `file_offer` | `fid`, `name`, `mime`, `size` | a direct P2P transfer offer (for files routed via P2P) |
+| `file_ok` / `file_no` | `fid` | the recipient's answer to a P2P offer |
+| `file_need` | `fid`, `i` (list of indexes) | "these chunks are missing" — P2P resume |
+| `file` | `fid`, `name`, `mime`, `size`, `total`, `index`, `data` | one chunk of a P2P file (64 KB of plaintext) |
+| `blob` | `id`, `key`, `name`, `mime`, `size`, `sha`, `cap` | reference to a relay blob: `id` — blob, `key` — file key (base64), `sha` — SHA-256 of plaintext, `cap` — single-use `capability` |
 | `p2p` | `d` (SDP/ICE JSON) | direct-channel and call signalling |
+| `rekey` | — | ask the peer to reset the session and resend the profile (self-healing after desync) |
 
 If the plaintext is not JSON it is treated as a legacy `msg`.
 
@@ -163,8 +178,19 @@ uses it to authorise reads and stores just its hash.
 
 ## 10. Files: hybrid delivery P2P + `/blob`
 
-One route is not enough: on a mobile network the direct channel comes and goes. So there are two, and the
-receiver picks after `file_offer` (threshold — **10 MB**).
+One route is not enough: on a mobile network the direct channel comes and goes. So there are two.
+
+**Route selection (outgoing file):**
+
+| Condition | Route |
+|---|---|
+| size ≥ **5 MB**, MIME not `audio/*`, IP not hidden, file not already encrypted (KF1), socket open | **P2P first**, falling back to `/blob` after **15 seconds** if the peer does not answer |
+| everything else (voice is always included) | straight to **`/blob`** |
+
+Maximum file size — **2 GB** (`konMaxFileBytes`, a soft limit: available space and network really bound it).
+
+**The "Accept / Decline" prompt appears only for a P2P offer** (`file_offer`), i.e. for files that took the
+direct route. Files over `/blob` are accepted automatically — there is no offer for them.
 
 ### 10.1. Direct (P2P)
 
@@ -173,7 +199,7 @@ receiver picks after `file_offer` (threshold — **10 MB**).
 - SHA-256 is computed as a **stream** on both sides, a final control frame carries the hash: a corrupted file is
   rejected and deleted;
 - the relay only carries tiny `p2p` signals (SDP/ICE); the file itself never passes through it;
-- file size up to **1 TB**.
+- missing chunks are recovered through `file_need` (the recipient names the indexes).
 
 ### 10.2. Through the relay (`/blob`)
 
@@ -182,7 +208,7 @@ Second socket `wss://<host>/blob/{kon_id}`, chunks of **512 KB**, data as binary
 | Frame | Direction | Fields | Meaning |
 |---|---|---|---|
 | `blob_put` | C → S | `id`, `offset`, `size`, `capability` | write starting at `offset` |
-| `blob_ack` | S → C | `blob_id`, `got`, `size` | "this many bytes accepted" — back pressure |
+| `blob_ack` | S → C | `blob_id`, `got`, `size` | "this many bytes accepted" — back pressure, **every 1 MB** |
 | `blob_ok` | S → C | `blob_id`, `size` | upload finished |
 | `blob_stat` | C ↔ S | `blob_id`, `size` | bytes already accepted — for resume |
 | `blob_done` | C → S | `blob_id` | sender closed the file |
@@ -203,13 +229,14 @@ Second socket `wss://<host>/blob/{kon_id}`, chunks of **512 KB**, data as binary
 | Resume | `blob_put` with `offset > 0` continues the file; "start over" is impossible — truncation and rewrite are refused |
 | Download | `blob_get` → binary frames → `blob_end` |
 
-That is what makes delivery hybrid: if P2P fails, the file goes through the relay, and a broken link does not
-reset progress.
+Wire chunk format: `nonce(12) ‖ ciphertext ‖ tag(16)` with `nonce = seed(8 bytes) + index(4 bytes BE)`.
+There is no `KF2` magic here — this is a raw chunk; whole-file integrity is carried as the `SHA-256` of the
+plaintext that the sender puts into the `blob.sha` envelope (§9) and the recipient verifies after download.
 
-## 11. KF2 — the streaming container
+## 11. KF2 — the streaming container for local files
 
-Files (and the local history file) are not encrypted whole in memory: phones crashed with OOM on large volumes.
-The **KF2** format mirrors the streaming blob layout.
+History and attachments are encrypted on the device as a stream: phones crashed with OOM when a large file was
+buffered whole in memory. The **KF2** format mirrors the streaming blob layout.
 
 ```
 KF2  ::= "KF2"(3 bytes: 0x4B 0x46 0x32) || seed(8 bytes) || chunk*
@@ -221,10 +248,13 @@ chunk ::= nonce(12) || ciphertext || tag(16)
 | Magic | `KF2` — 3 bytes |
 | Header | `seed` — 8 random bytes per file |
 | Chunk of plaintext | **512 KB** |
-| Nonce | derived from `seed` and the chunk index: `nonce = f(seed, index)` |
+| Nonce | `nonce = seed(8 bytes) + chunkIndex(4 bytes BE)` |
 | Cipher | AES-256-GCM, every chunk has its own 16-byte tag |
-| File integrity | `SHA-256` of the whole file, computed as a stream and verified separately |
-| Compatibility | reading understands the new `KF2` and the old whole-file format |
+| SHA-256 | computed **per chunk** and returned as a list for verification (not whole-file) |
+| Compatibility | reading understands `KF2` and the legacy `KF1` (`"KF1" + nonce(12) + ct + tag(16)`, one GCM over the whole file) |
+
+Distinguish carefully: **KF2/KF1 are local on-device file formats**. Relay-blob transfer uses the same chunked
+GCM but without the `KF2` magic, and a separate whole-file `SHA-256` travels in the envelope (§10.2).
 
 The native implementation is [`native/KonNativeCrypto.kt`](../native/KonNativeCrypto.kt); the Dart mirror lives
 in the app (history packing) so both sides understand one container.
@@ -233,7 +263,7 @@ in the app (history packing) so both sides understand one container.
 
 | Item | How |
 |---|---|
-| TURN credentials | `GET /turn`, only with a token obtained in §3; without it — `401` |
+| TURN credentials | `GET /turn`, only with the authorization token (§3), passed as `?token=`; without it — **403** |
 | Scheme | coturn REST: `{"username":"<expiry>:kon","credential":"<base64 HMAC-SHA1>","urls":[…],"ttl":3600}` |
 | Signing secret | `KON_TURN_SECRET` in the relay environment; never sent to clients |
 | Signalling | `p2p` envelopes (SDP/ICE) over `/ws`, marked `ephemeral: true` — they never enter the offline queue |
@@ -264,6 +294,7 @@ sequenceDiagram
     R->>A: {"type":"auth_ok","token":…}
     A->>A: ratchet → MK, box = AES-256-GCM(MK, nonce, {"k":"msg",…})
     A->>R: {"type":"send","to":konIdB,"payload":box,"pk":pubA}
+    R->>A: {"type":"send_ack","msg_id":…}
     R->>R: Bob offline? packet into SQLite (TTL 7 days)
     R->>B: {"type":"packet","from":konIdA,"payload":box,"pk":pubA}
     B->>B: check konIdA == SHA-256(pubA)[:32], ratchet → same MK
@@ -279,18 +310,18 @@ sequenceDiagram
     participant R as Relay (/blob)
     participant B as Recipient
 
-    A->>B: (over /ws) {"k":"blob","bid","size","sha","cap"}
-    A->>R: WS /blob/konIdA, {"type":"blob_stat","blob_id":bid}
+    A->>B: (over /ws) {"k":"blob","id","key","size","sha","cap"}
+    A->>R: WS /blob/konIdA, {"type":"blob_stat","blob_id":id}
     R->>A: {"type":"blob_stat","size":<accepted>}
     Note over A,R: connection drops
     A->>R: {"type":"blob_put","offset":<accepted>,"size":…}
     loop until the end of the file
         A->>R: binary frame 512 KB
-        R->>A: {"type":"blob_ack","got":…}
+        R->>A: {"type":"blob_ack","got":…}  (every 1 MB)
     end
     A->>R: {"type":"blob_done"}
     R->>A: {"type":"blob_done_ack"}
-    B->>R: WS /blob/konIdB, {"type":"blob_get","blob_id":bid,"capability":cap}
+    B->>R: WS /blob/konIdB, {"type":"blob_get","blob_id":id,"capability":cap}
     R->>B: binary frames … {"type":"blob_end"}
     Note over R: the file is deleted after delivery or in an hour
 ```
